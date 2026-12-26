@@ -1,0 +1,138 @@
+[
+  {
+    "name": "HdmiMaxPixels",
+    "label": "Largest HDMI mode",
+    "help": "Only matters with a TV or monitor on HDMI. The largest picture offered. 3840x2160 at 60 Hz: every mode the screen takes. With YCbCr 4:2:0: 4K at 60 Hz over a slower signal, for a TV or cable that stays black, flickers or only offers 30 Hz at 4K; small coloured text looks softer. 3840x2160 at 30 Hz: 4K over the slower signal in full colour. 2560x1600 and 1920x1080: no larger modes; they free 17 and 25 MB of the 33 MB set aside for 4K. Applies after a restart.",
+    "type": "choice",
+    "default": "8294400",
+    "choices": [
+      {
+        "value": "8294400",
+        "label": "3840x2160 at 60 Hz"
+      },
+      {
+        "value": "8294402",
+        "label": "4K at 60 Hz (YCbCr 4:2:0)"
+      },
+      {
+        "value": "8294401",
+        "label": "3840x2160 at 30 Hz"
+      },
+      {
+        "value": "4096000",
+        "label": "2560x1600"
+      },
+      {
+        "value": "2073600",
+        "label": "1920x1080"
+      }
+    ],
+    "drivers": [
+      "display"
+    ],
+    "risk": "safe",
+    "needs": "Mali display driver (maliwddm) 7.11.47 or later"
+  },
+  {
+    "name": "DpMaxPixels",
+    "label": "Largest DisplayPort mode",
+    "help": "Only matters with a screen on USB-C DisplayPort. The driver sets memory aside at start for the largest DisplayPort picture, and offers no larger mode. 3840x2160 (at 30 Hz) takes 33 MB, 2560x1600 16 MB. Applies after a restart.",
+    "type": "choice",
+    "default": "4096000",
+    "choices": [
+      {
+        "value": "4096000",
+        "label": "2560x1600"
+      },
+      {
+        "value": "8294400",
+        "label": "3840x2160 (30 Hz)"
+      }
+    ],
+    "drivers": [
+      "display"
+    ],
+    "risk": "safe",
+    "needs": "Mali display driver (maliwddm) 7.11.47.2799 or later"
+  },
+  {
+    "name": "DpAudio",
+    "label": "DisplayPort sound",
+    "help": "Only matters with a screen on USB-C DisplayPort. Sound goes to the screen as a second output, \"Digital Output\", that you pick in Windows' sound settings. Normal: only to a screen that says it has speakers. Always: also to a screen that does not say so, if a monitor with speakers or a headphone jack stays silent. Never: no sound on DisplayPort. Applies after a restart.",
+    "type": "choice",
+    "default": "1",
+    "choices": [
+      {
+        "value": "1",
+        "label": "Normal"
+      },
+      {
+        "value": "2",
+        "label": "Always"
+      },
+      {
+        "value": "0",
+        "label": "Never"
+      }
+    ],
+    "drivers": [
+      "display"
+    ],
+    "risk": "safe",
+    "needs": "Firmware 046bc8cf and Mali display driver (maliwddm) 7.11.47.2762 or later"
+  },
+  {
+    "name": "DpHdmiPll",
+    "label": "1440p on a USB-C monitor",
+    "help": "Off: a USB-C DisplayPort monitor gets the modes that the fixed clocks can make, such as 1920x1080 and 3840x2160 at 30 Hz. On: modes that need their own clock are offered too, such as 2560x1440 at 60 Hz, from the HDMI port's clock while no HDMI screen is in use. New and not yet run on a Vita: if the USB-C screen stays black, choose another resolution or turn it off again. Applies after a restart.",
+    "type": "bool",
+    "default": "0",
+    "drivers": [
+      "display"
+    ],
+    "risk": "safe",
+    "needs": "Mali display driver (maliwddm) newer than 7.11.47.2920"
+  },
+  {
+    "name": "UsbcDpHdmi",
+    "label": "TV plugged in after start",
+    "help": "Only matters with a TV on HDMI or a screen on USB-C DisplayPort plugged in after start. It comes on next to the built-in screen (the first time, choose Extend with Win+P). HDMI and DisplayPort take turns: First plugged keeps it; HDMI first or DisplayPort first lets that one take over. Off: a TV is only seen if plugged in at start. Applies after a restart.",
+    "type": "choice",
+    "default": "1",
+    "choices": [
+      {
+        "value": "1",
+        "label": "First plugged"
+      },
+      {
+        "value": "2",
+        "label": "HDMI first"
+      },
+      {
+        "value": "3",
+        "label": "DisplayPort first"
+      },
+      {
+        "value": "0",
+        "label": "Off"
+      }
+    ],
+    "drivers": [
+      "display"
+    ],
+    "risk": "safe",
+    "needs": "Mali display driver (maliwddm) 7.11.47.2799 or later"
+  },
+  {
+    "name": "DisplayOffSignal",
+    "label": "TV sleeps when Windows turns the display off",
+    "help": "Only matters with a TV or monitor on HDMI or USB-C DisplayPort. Off: when Windows turns the display off, the TV only gets a black picture and stays awake. On: its signal is taken away, so it goes to sleep, and comes back with the display. New and not yet run on a Vita: if the TV does not come back, or windows move to the built-in screen, turn it off again. Applies after a restart.",
+    "type": "bool",
+    "default": "0",
+    "drivers": [
+      "display"
+    ],
+    "risk": "safe",
+    "needs": "Mali display driver (maliwddm) 7.11.47.2920 or later"
+  }
+]

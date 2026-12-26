@@ -1,0 +1,10 @@
+{
+  "MESA_WSI_WIN32_PACING": {
+    "choices": {
+      "strict": "Always wait for the compositor"
+    }
+  },
+  "MALIKM_TILER_HEAP_MB": {
+    "step": 16
+  }
+}
