@@ -104,20 +104,32 @@ def main():
                     seen[callee] = path
                     todo.append(callee)
 
-    # Request ownership.
+    # Request ownership. MshcWatchdogDpc is this tree's request watchdog: it
+    # fails (or, with all data in, completes) a request the controller never
+    # finished, and takes it the same way, so whoever comes second finds
+    # SdportRequest NULL.
+    take = (r"InterlockedCompareExchangePointer\(\s*\(PVOID volatile \*\)&MshcExtension->SdportRequest,"
+            r"\s*NULL,\s*Request\)\s*==\s*Request\)\)\s*\{")
     callers = [fn for fn, body in bodies.items() if "SdPortCompleteRequest(" in body]
-    if callers != ["MshcCompleteRequest"]:
-        print(f"FAIL: SdPortCompleteRequest must be called from MshcCompleteRequest only, found in {callers}")
+    if not set(callers) <= {"MshcCompleteRequest", "MshcWatchdogDpc"} or "MshcCompleteRequest" not in callers:
+        print("FAIL: SdPortCompleteRequest must be called from MshcCompleteRequest (and the request watchdog) "
+              f"only, found in {callers}")
         fail = 1
     else:
         body = bodies["MshcCompleteRequest"]
         calls = body.count("SdPortCompleteRequest(")
-        guard = re.search(
-            r"InterlockedCompareExchangePointer\(\s*\(PVOID volatile \*\)&MshcExtension->SdportRequest,\s*NULL,\s*Request\)\s*==\s*Request\)\)\s*\{\s*SdPortCompleteRequest\(",
-            body)
+        guard = re.search(take + r"\s*SdPortCompleteRequest\(", body)
         if calls != 1 or guard is None:
             print("FAIL: MshcCompleteRequest must hand a request to sdport once, behind the SdportRequest compare-exchange")
             fail = 1
+        if "MshcWatchdogDpc" in callers:
+            body = bodies["MshcWatchdogDpc"]
+            guard = re.search(take, body)
+            if (body.count("SdPortCompleteRequest(") != 1 or guard is None
+                    or body.index("SdPortCompleteRequest(") < guard.end()):
+                print("FAIL: MshcWatchdogDpc must hand a request to sdport once, after taking it with the "
+                      "SdportRequest compare-exchange")
+                fail = 1
 
     # Teardown. sdport calls Cleanup before it disconnects the interrupts, so:
     # the ISR must check Shutdown before it logs or touches platform info;

@@ -519,6 +519,16 @@ jobs:
           g++ -std=c++14 -Wall -Wextra -Werror -I. -x c++ -c inc.c -o /dev/null
           ./idmactest
           ./idmactest-asan
+      # the driver's own functions, taken out of dwcmshc.cpp
+      - name: A card that stays busy after a write
+        run: tools/mshcbusytest/run.sh
+      # CMD52 aborts and CMD53 byte mode, the header the driver compiles
+      - name: SDIO aborts and transfers that are not whole words
+        run: |
+          set -eux
+          gcc -std=c11 -g -O1 -fsanitize=address,undefined -fno-sanitize-recover=all -Wall -Wextra -Werror \
+              -o mshcsdiotest tools/mshcsdiotest/main.c
+          ./mshcsdiotest
 
   socidtest:
     name: SoC identity tables (Linux, gcc)
@@ -1545,6 +1555,23 @@ jobs:
       - uses: actions/checkout@v4
       - name: Build and test
         run: make -C drivers/usb/rkusbcpd/test run
+      - name: rkohci's own code against a model of the controller and its clocks
+        run: make -C drivers/usb/rkohci/test run
+
+  driver-bounds:
+    name: driver bounds and parser fuzzing (Linux, gcc)
+    # tools/drvtest: the PL330 audio programs for every buffer size, run on
+    # a PL330 interpreter, and the small checks in front of the decoder, the
+    # HDMI input and Ethernet receive. tools/fuzz: the parsers of what
+    # comes from the air, the USB-C partner and firmware files, with a
+    # fixed seed under ASan and UBSan.
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Bounds
+        run: make -C tools/drvtest run
+      - name: Fuzz
+        run: make -C tools/fuzz run RUNS=100000
 
   pin40-scripts:
     name: 40-pin PowerShell samples (Windows PowerShell 5.1)
