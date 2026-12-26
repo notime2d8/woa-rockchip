@@ -18,9 +18,9 @@
 #define RKU_POOL_TAG    'tUkR'
 
 #define RKU_LOG(fmt, ...) \
-    DbgPrintEx(DPFLTR_IHVDRIVER_ID, DPFLTR_INFO_LEVEL, "rk3xuart: " fmt "\n", __VA_ARGS__)
+    DbgPrintEx(DPFLTR_IHVDRIVER_ID, DPFLTR_INFO_LEVEL, "rk3xuart: " fmt "\n", ##__VA_ARGS__)
 #define RKU_ERR(fmt, ...) \
-    DbgPrintEx(DPFLTR_IHVDRIVER_ID, DPFLTR_ERROR_LEVEL, "rk3xuart: " fmt "\n", __VA_ARGS__)
+    DbgPrintEx(DPFLTR_IHVDRIVER_ID, DPFLTR_ERROR_LEVEL, "rk3xuart: " fmt "\n", ##__VA_ARGS__)
 
 /* ------------------------------------------------------------ DW APB UART
  *
