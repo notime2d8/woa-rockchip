@@ -40,7 +40,7 @@ Rk3xSpiMapTransfer(
     *Length = (ULONG)descriptor.TransferLength;
     *Write = (descriptor.Direction == SpbTransferDirectionToDevice);
 
-    if (mdl == NULL) {
+    if (mdl == NULL || descriptor.TransferLength > MmGetMdlByteCount(mdl)) {
         return NULL;
     }
     return MmGetSystemAddressForMdlSafe(mdl, NormalPagePriority | MdlMappingNoExecute);
@@ -68,7 +68,7 @@ Rk3xSpiEvtTargetConnect(
 
     connection =
         (PRH_QUERY_CONNECTION_PROPERTIES_OUTPUT_BUFFER)params.ConnectionParameters;
-    if (connection->PropertiesLength < sizeof(PNP_SERIAL_BUS_DESCRIPTOR)) {
+    if (connection->PropertiesLength < sizeof(PNP_SPI_SERIAL_BUS_DESCRIPTOR)) {
         return STATUS_INVALID_PARAMETER;
     }
 
@@ -84,6 +84,11 @@ Rk3xSpiEvtTargetConnect(
         RkLog(RK_DBG_ERROR, "only 8-bit frames supported (got %u)\n",
               spiDescriptor->DataBitLength);
         return STATUS_NOT_SUPPORTED;
+    }
+
+    if (spiDescriptor->DeviceSelection >= RKSPI_CS_COUNT) {
+        RkLog(RK_DBG_ERROR, "no chip select %u\n", spiDescriptor->DeviceSelection);
+        return STATUS_INVALID_PARAMETER;
     }
 
     WDF_OBJECT_ATTRIBUTES_INIT_CONTEXT_TYPE(&attributes, RK3XSPI_TARGET);
@@ -199,6 +204,10 @@ Rk3xSpiEvtIoSequence(
         ULONG len;
         BOOLEAN write;
         (VOID)Rk3xSpiMapTransfer(SpbRequest, i, &len, &write);
+        if (len > RK3XSPI_MAX_SEQUENCE - total) {
+            SpbRequestComplete(SpbRequest, STATUS_INVALID_PARAMETER);
+            return;
+        }
         total += len;
     }
 
@@ -273,34 +282,94 @@ Rk3xSpiEvtIoOther(
 {
     PRK3XSPI_CONTEXT ctx = GetControllerContext(Controller);
     PRK3XSPI_TARGET target = GetTargetContext(SpbTarget);
-    PVOID txBuf;
-    PVOID rxBuf;
-    ULONG txLen;
-    ULONG rxLen;
-    BOOLEAN write;
+    SPB_REQUEST_PARAMETERS params;
+    SPB_TRANSFER_DESCRIPTOR tx;
+    SPB_TRANSFER_DESCRIPTOR rx;
+    PMDL txMdl;
+    PMDL rxMdl;
+    PUCHAR txBuffer;
+    PUCHAR rxBuffer;
+    PUCHAR pad;
+    ULONG txLength;
+    ULONG rxLength;
     NTSTATUS status;
 
     UNREFERENCED_PARAMETER(OutputBufferLength);
     UNREFERENCED_PARAMETER(InputBufferLength);
 
-    //
-    // SPI full-duplex: two equal-length transfers (write = index 0, read =
-    // index 1) clocked simultaneously.
-    //
     if (IoControlCode != IOCTL_SPB_FULL_DUPLEX) {
         SpbRequestComplete(SpbRequest, STATUS_NOT_SUPPORTED);
         return;
     }
 
-    txBuf = Rk3xSpiMapTransfer(SpbRequest, 0, &txLen, &write);
-    rxBuf = Rk3xSpiMapTransfer(SpbRequest, 1, &rxLen, &write);
-    if (txBuf == NULL || rxBuf == NULL || txLen != rxLen) {
+    SPB_REQUEST_PARAMETERS_INIT(&params);
+    SpbRequestGetParameters(SpbRequest, &params);
+    if (params.SequenceTransferCount != 2) {
         SpbRequestComplete(SpbRequest, STATUS_INVALID_PARAMETER);
         return;
     }
 
-    status = Rk3xSpiTransfer(ctx, target, (PUCHAR)txBuf, (PUCHAR)rxBuf, txLen);
+    SPB_TRANSFER_DESCRIPTOR_INIT(&tx);
+    SPB_TRANSFER_DESCRIPTOR_INIT(&rx);
+    SpbRequestGetTransferParameters(SpbRequest, 0, &tx, &txMdl);
+    SpbRequestGetTransferParameters(SpbRequest, 1, &rx, &rxMdl);
 
-    WdfRequestSetInformation((WDFREQUEST)SpbRequest, NT_SUCCESS(status) ? txLen : 0);
+    //
+    // Write = index 0, read = index 1, clocked at the same time. They may
+    // differ in length: zeros go out after the end of the write, and what
+    // comes in after the end of the read is dropped.
+    //
+    if (tx.Direction != SpbTransferDirectionToDevice ||
+        rx.Direction != SpbTransferDirectionFromDevice ||
+        tx.DelayInUs != 0 || rx.DelayInUs != 0 ||
+        tx.TransferLength == 0 || tx.TransferLength > MAXULONG ||
+        rx.TransferLength == 0 || rx.TransferLength > MAXULONG ||
+        txMdl == NULL || rxMdl == NULL ||
+        tx.TransferLength > MmGetMdlByteCount(txMdl) ||
+        rx.TransferLength > MmGetMdlByteCount(rxMdl)) {
+        SpbRequestComplete(SpbRequest, STATUS_INVALID_PARAMETER);
+        return;
+    }
+
+    txBuffer = MmGetSystemAddressForMdlSafe(txMdl, NormalPagePriority | MdlMappingNoExecute);
+    rxBuffer = MmGetSystemAddressForMdlSafe(rxMdl, NormalPagePriority | MdlMappingNoExecute);
+    if (txBuffer == NULL || rxBuffer == NULL) {
+        SpbRequestComplete(SpbRequest, STATUS_INSUFFICIENT_RESOURCES);
+        return;
+    }
+
+    txLength = (ULONG)tx.TransferLength;
+    rxLength = (ULONG)rx.TransferLength;
+    if (txLength == rxLength) {
+        status = Rk3xSpiTransfer(ctx, target, txBuffer, rxBuffer, txLength);
+    } else {
+        //
+        // The transfer routine clocks equal-length buffers: the shorter
+        // side gets a padded copy (ExAllocatePool2 zeroes it).
+        //
+        ULONG length = (txLength > rxLength) ? txLength : rxLength;
+
+        if (length > RK3XSPI_MAX_SEQUENCE) {
+            SpbRequestComplete(SpbRequest, STATUS_INVALID_PARAMETER);
+            return;
+        }
+        pad = (PUCHAR)ExAllocatePool2(POOL_FLAG_NON_PAGED, length, RK3XSPI_POOL_TAG);
+        if (pad == NULL) {
+            SpbRequestComplete(SpbRequest, STATUS_INSUFFICIENT_RESOURCES);
+            return;
+        }
+        if (txLength < rxLength) {
+            RtlCopyMemory(pad, txBuffer, txLength);
+            status = Rk3xSpiTransfer(ctx, target, pad, rxBuffer, length);
+        } else {
+            status = Rk3xSpiTransfer(ctx, target, txBuffer, pad, length);
+            if (NT_SUCCESS(status)) {
+                RtlCopyMemory(rxBuffer, pad, rxLength);
+            }
+        }
+        ExFreePoolWithTag(pad, RK3XSPI_POOL_TAG);
+    }
+    WdfRequestSetInformation((WDFREQUEST)SpbRequest,
+                             NT_SUCCESS(status) ? tx.TransferLength + rx.TransferLength : 0);
     SpbRequestComplete(SpbRequest, status);
 }

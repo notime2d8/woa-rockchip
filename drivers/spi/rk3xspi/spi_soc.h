@@ -12,6 +12,12 @@
  *   RK3576  RKCP3003  0x2ACF0000 0x2AD00000 0x2AD10000 0x2AD20000 0x2AD30000
  *           SPI0..SPI4 (edk2-rk3576 Spi.asl, mainline rk3576.dtsi)
  *
+ *   RK3588  RKCP3007  0xFEB00000 0xFEB10000 0xFEB20000 0xFEB30000 0xFECB0000
+ *           SPI0..SPI4 (mainline rk3588-base.dtsi); an ID of their own,
+ *           because RKCP3003 is this SoC's I2S. The INF binds RKCP3003; a
+ *           package for an RK3588 board binds RKCP3007 instead, never both
+ *           (rk3xi2sbus has to get RKCP3003 there).
+ *
  * Plain C with no headers, shared by the driver and tools/socidtest.
  *
  * Copyright (c) 2026 Ga Hing Woo <gahing@gahingwoo.com>
@@ -35,11 +41,16 @@ static const SPI_SOC SpiSocTable[] = {
     { "RKCP3003", RkSocRk3576, 0x2AD10000ULL },
     { "RKCP3003", RkSocRk3576, 0x2AD20000ULL },
     { "RKCP3003", RkSocRk3576, 0x2AD30000ULL },
+    { "RKCP3007", RkSocRk3588, 0xFEB00000ULL },
+    { "RKCP3007", RkSocRk3588, 0xFEB10000ULL },
+    { "RKCP3007", RkSocRk3588, 0xFEB20000ULL },
+    { "RKCP3007", RkSocRk3588, 0xFEB30000ULL },
+    { "RKCP3007", RkSocRk3588, 0xFECB0000ULL },
 };
 
 #define SPI_SOC_COUNT   (sizeof(SpiSocTable) / sizeof(SpiSocTable[0]))
 
-static const char *const SpiSocHids[] = { "RKCP3003" };
+static const char *const SpiSocHids[] = { "RKCP3003", "RKCP3007" };
 #define SPI_SOC_HID_COUNT   (sizeof(SpiSocHids) / sizeof(SpiSocHids[0]))
 
 /* The entry for this HID at this register base, or 0. */

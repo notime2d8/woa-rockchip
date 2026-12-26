@@ -51,6 +51,9 @@ Environment:
 #define RKSPI_CR0_SCPH          (1u << 6)     // clock phase (CPHA)
 #define RKSPI_CR0_SCPOL         (1u << 7)     // clock polarity (CPOL)
 #define RKSPI_CR0_CSM_KEEP      (0u << 8)     // keep CS asserted between frames
+#define RKSPI_CR0_SSD_ONE       (1u << 10)    // one SCK cycle from CS to clock
+#define RKSPI_CR0_EM_BIG        (1u << 11)    // big-endian data in each frame
+#define RKSPI_CR0_BHT_8BIT      (1u << 13)    // use 8-bit bus halfword transfers
 #define RKSPI_CR0_FBM_MSB       (0u << 12)    // MSB first
 #define RKSPI_CR0_FRF_SPI       (0u << 16)    // Motorola SPI frame format
 #define RKSPI_CR0_XFM_TR        (0u << 18)    // transmit & receive (full duplex)
@@ -68,10 +71,28 @@ Environment:
 #define RKSPI_SR_RF_FULL        (1u << 4)
 
 //
+// ISR / IMR / RISR bits, ICR.
+//
+#define RKSPI_INT_TF_EMPTY      (1u << 0)
+#define RKSPI_INT_TF_OVERFLOW   (1u << 1)
+#define RKSPI_INT_RF_UNDERFLOW  (1u << 2)
+#define RKSPI_INT_RF_OVERFLOW   (1u << 3)
+#define RKSPI_INT_RF_FULL       (1u << 4)   // RXFLR > RXFTLR (level)
+#define RKSPI_INT_MASK          0x1Fu
+#define RKSPI_ICR_ALL           0xFFFFFFFFu
+
+//
+// VERSION values with the 64-entry FIFO (spi-rockchip.c get_fifo_len).
+//
+#define RKSPI_VER2_TYPE1        0x05EC0002u
+#define RKSPI_VER2_TYPE2        0x00110002u
+
+//
 // SSIENR / SER.
 //
 #define RKSPI_SSIENR_ENABLE     (1u << 0)
 #define RKSPI_SER_CS(_n)        (1u << (_n))
+#define RKSPI_CS_COUNT          2        // native chip selects
 
 //
 // BAUDR limits (even divider): sclk = spi_input_clk / BAUDR.
@@ -80,10 +101,11 @@ Environment:
 #define RKSPI_BAUDR_MAX         65534
 
 //
-// FIFO depth (frames). RK3576 SPI v2 has a 64-entry FIFO; 32 is the safe
-// minimum across variants and is what we pump against.
+// FIFO depth (frames). RK3576 SPI v2 has a 64-entry FIFO (read from VERSION
+// at start); 32 is the safe minimum across variants.
 //
 #define RKSPI_FIFO_DEPTH        32
+#define RKSPI_FIFO_DEPTH_V2     64
 
 #define RKSPI_MAX_FRAMES        0xFFFF   // CTRLR1 is 16-bit
 
@@ -110,4 +132,30 @@ RkSpiWrite(
     )
 {
     WRITE_REGISTER_ULONG((volatile ULONG *)(Base + Off), Value);
+}
+
+//
+// FIFO data accessors without the DSB the plain ones issue on ARM64. The map
+// is Device memory, so accesses to the controller stay in program order; the
+// DSB only made every TXDR write wait for the previous one to reach the APB
+// (~0.3 us each, 64 per gamepad frame). The next fenced access (SER, IMR)
+// still completes them all first.
+//
+FORCEINLINE
+ULONG
+RkSpiReadData(
+    _In_ volatile UCHAR *Base
+    )
+{
+    return READ_REGISTER_NOFENCE_ULONG((volatile ULONG *)(Base + RKSPI_RXDR));
+}
+
+FORCEINLINE
+VOID
+RkSpiWriteData(
+    _In_ volatile UCHAR *Base,
+    _In_ ULONG Value
+    )
+{
+    WRITE_REGISTER_NOFENCE_ULONG((volatile ULONG *)(Base + RKSPI_TXDR), Value);
 }
