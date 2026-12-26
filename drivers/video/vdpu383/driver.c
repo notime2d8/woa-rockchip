@@ -4,8 +4,9 @@
  *
  * A KMDF function driver for ACPI\RKCP0383, which edk2-rk3576 publishes in
  * an SSDT (Vdec.asl) only when "Video Decoder (VDPU383)" is enabled in
- * setup. The firmware has powered PD_VDEC and set the decoder's clocks; this
- * driver touches neither, and has no power management of its own.
+ * setup. The firmware has powered PD_VDEC and set the decoder's clocks. This
+ * driver leaves the domain and the clock gates alone and only slows the
+ * clocks while the decoder is idle (see "idle power-down").
  *
  * It does not decode. It gives a test program (tools/vdpu383test) what it
  * needs to decode through the hardware: DMA buffers mapped into the
@@ -68,11 +69,14 @@
 
 DRIVER_INITIALIZE DriverEntry;
 EVT_WDF_DRIVER_DEVICE_ADD V383EvtDeviceAdd;
+EVT_WDF_DRIVER_UNLOAD V383EvtDriverUnload;
+VOID V383ProcessNotify(_In_ HANDLE ParentId, _In_ HANDLE ProcessId, _In_ BOOLEAN Create);
 EVT_WDF_DEVICE_PREPARE_HARDWARE V383EvtPrepareHardware;
 EVT_WDF_DEVICE_RELEASE_HARDWARE V383EvtReleaseHardware;
 EVT_WDF_DEVICE_D0_ENTRY V383EvtD0Entry;
 EVT_WDF_DEVICE_D0_ENTRY_POST_INTERRUPTS_ENABLED V383EvtD0EntryPostInterrupts;
 EVT_WDF_DEVICE_D0_EXIT_PRE_INTERRUPTS_DISABLED V383EvtD0ExitPreInterrupts;
+EVT_WDF_DEVICE_D0_EXIT V383EvtD0Exit;
 EVT_WDF_INTERRUPT_ISR V383EvtDecIsr;
 EVT_WDF_INTERRUPT_DPC V383EvtDecDpc;
 EVT_WDF_INTERRUPT_ISR V383EvtMmuIsr;
@@ -127,7 +131,7 @@ V383Crumb(_In_ PDEVICE_CONTEXT Ctx, _In_ PCWSTR Step)
     DECLARE_UNICODE_STRING_SIZE(prev, 64);
 
     V383_LOG("step %ws", Step);
-    if (!V383OpenParams(Ctx, KEY_READ | KEY_WRITE, &key))
+    if (Ctx->Quiet || !V383OpenParams(Ctx, KEY_READ | KEY_WRITE, &key))
         return;
     RtlInitUnicodeString(&n, L"LastStep");
     if (NT_SUCCESS(WdfRegistryQueryUnicodeString(key, &n, NULL, &prev))) {
@@ -146,7 +150,7 @@ V383Fact(_In_ PDEVICE_CONTEXT Ctx, _In_ PCWSTR Name, _In_ ULONG Value)
 {
     WDFKEY key;
 
-    if (!V383OpenParams(Ctx, KEY_WRITE, &key))
+    if (Ctx->Quiet || !V383OpenParams(Ctx, KEY_WRITE, &key))
         return;
     V383PutULong(key, Name, Value);
     (VOID)ZwFlushKey(WdfRegistryWdmGetHandle(key));
@@ -329,6 +333,7 @@ V383MmuEnable(
         return V981MmuEnable(Ctx);
     KeMemoryBarrier();
     __dsb(_ARM64_BARRIER_SY);          /* table writes (non-cached) before the walk */
+    InterlockedExchange(&Ctx->MmuFaultBurst, 0);
     for (i = 0; i < 2; i++) {
         ULONG b = Ctx->MmuBase[i];
 
@@ -980,7 +985,7 @@ V383EvtDecDpc(
  * core reset (V383Run): the IO address was not one of the caller's
  * buffers, so the picture is wrong whatever else happens. A core that
  * keeps faulting has the IOMMU interrupt masked after
- * V383_MMU_FAULTS_PER_RUN; V383MmuEnable unmasks it.
+ * V383_MMU_FAULTS_MAX (v383_mask_faults()); V383MmuEnable unmasks it.
  */
 BOOLEAN
 V383EvtMmuIsr(
@@ -1034,15 +1039,16 @@ V383EvtMmuIsr(
         }
         V383Wr(ctx, b + RK_MMU_INT_CLEAR, st);
         InterlockedIncrement(&ctx->MmuFaults);
-        if (ctx->RunPending) {
-            if (InterlockedIncrement(&ctx->RunMmuFaults) == 1) {
-                ctx->RunFaultAddr = addr;
-                ctx->RunFaultStatus = mst;
-            }
-            if (ctx->RunMmuFaults > V383_MMU_FAULTS_PER_RUN) {
-                V383Wr(ctx, ctx->MmuBase[0] + RK_MMU_INT_MASK, 0);
-                V383Wr(ctx, ctx->MmuBase[1] + RK_MMU_INT_MASK, 0);
-            }
+        if (ctx->RunPending && InterlockedIncrement(&ctx->RunMmuFaults) == 1) {
+            ctx->RunFaultAddr = addr;
+            ctx->RunFaultStatus = mst;
+        }
+        /* counted whether or not the decode is still pending: the DPC of
+         * the first fault takes RunPending, and the core goes on faulting
+         * until the waiting thread has reset it */
+        if (v383_mask_faults((unsigned)InterlockedIncrement(&ctx->MmuFaultBurst))) {
+            V383Wr(ctx, ctx->MmuBase[0] + RK_MMU_INT_MASK, 0);
+            V383Wr(ctx, ctx->MmuBase[1] + RK_MMU_INT_MASK, 0);
         }
         ours = TRUE;
     }
@@ -1070,6 +1076,136 @@ V383EvtMmuDpc(
         KeSetEvent(&ctx->RunDone, IO_NO_INCREMENT, FALSE);
 }
 
+/* -------------------------------------------------- idle power-down */
+
+/*
+ * After IdlePowerDownMs without a picture (Device Parameters, default 3000,
+ * 0: never) KMDF takes the device to D3, and back to D0 when the next
+ * request reaches the queue. The queue is power managed, so a decode, or
+ * one waiting in the queue, keeps the device in D0, and D0 exit never meets
+ * a decode. Allocations, imports and revokes go on in D3: they change the
+ * tables, and touch the IOMMU only while MmuLive. D0 entry sets up all the
+ * decoder forgets: IOMMU, cache, and the warm-up.
+ *
+ * In D3 the decoder's own clocks run at a 32nd of their parent. They are not
+ * gated, nor is the power domain off, because the firmware's _STA
+ * (Vdec.asl, both boards) says "not present" when a gate is closed or the
+ * domain is off: Windows would remove the device at the next scan for
+ * hardware, and may fail its return to D0. Firmware that has _PS0 and _PS3
+ * and an _STA that does not look at them can switch both: Windows runs _PS3
+ * after D0 exit and _PS0 before D0 entry, and nothing here has to change.
+ *
+ * Only dividers that no other block shares (clk-rk3576.c, clk-rk3588.c), in
+ * CRU registers whose upper half is the write mask.
+ */
+#define R76_CRU_BASE        0x27200000ULL
+#define R88_CRU_BASE        0xFD7C0000ULL
+#define CRU_CLKSEL(n)       (0x300 + (n) * 4)
+
+typedef struct _V38X_CLKDIV {
+    USHORT  Off;
+    USHORT  Mask;
+} V38X_CLKDIV;
+
+static const V38X_CLKDIV *
+V38xClkDivs(
+    _In_ PDEVICE_CONTEXT Ctx,
+    _Out_ ULONG *Count
+    )
+{
+    static const V38X_CLKDIV r76[] = {
+        { CRU_CLKSEL(110), 0x3E7C },    /* aclk_rkvdec_root (also the core's) [6:2], its _bak [13:9] */
+        { CRU_CLKSEL(111), 0x001F },    /* clk_rkvdec_hevc_ca */
+    };
+    static const V38X_CLKDIV r88[] = {
+        { CRU_CLKSEL(89), 0x007C },     /* aclk_rkvdec0_root */
+        { CRU_CLKSEL(90), 0x07DF },     /* clk_rkvdec0_ca [4:0], clk_rkvdec0_hevc_ca [10:6] */
+        { CRU_CLKSEL(91), 0x001F },     /* clk_rkvdec0_core */
+    };
+    static const V38X_CLKDIV av1[] = {
+        { CRU_CLKSEL(163), 0x001F },    /* aclk_av1_root */
+    };
+
+    C_ASSERT(ARRAYSIZE(r88) == RTL_NUMBER_OF_FIELD(DEVICE_CONTEXT, ClkSaved));
+    if (Ctx->Ip == V38X_IP_VPU981) {
+        *Count = ARRAYSIZE(av1);
+        return av1;
+    }
+    *Count = Ctx->Ip == V38X_IP_VDPU381 ? ARRAYSIZE(r88) : ARRAYSIZE(r76);
+    return Ctx->Ip == V38X_IP_VDPU381 ? r88 : r76;
+}
+
+/* No register of the decoder may be touched until V38xClocksFull. */
+static VOID
+V38xClocksSlow(
+    _In_ PDEVICE_CONTEXT Ctx
+    )
+{
+    const V38X_CLKDIV *d;
+    ULONG n, i;
+
+    if (!Ctx->Cru || Ctx->ClkSlow)
+        return;
+    d = V38xClkDivs(Ctx, &n);
+    for (i = 0; i < n; i++) {
+        Ctx->ClkSaved[i] = READ_REGISTER_ULONG(&Ctx->Cru[d[i].Off / 4]) & d[i].Mask;
+        WRITE_REGISTER_ULONG(&Ctx->Cru[d[i].Off / 4], ((ULONG)d[i].Mask << 16) | d[i].Mask);
+    }
+    Ctx->ClkSlow = TRUE;
+}
+
+/* The firmware's rates again. */
+static VOID
+V38xClocksFull(
+    _In_ PDEVICE_CONTEXT Ctx
+    )
+{
+    const V38X_CLKDIV *d;
+    ULONG n, i;
+
+    if (!Ctx->Cru || !Ctx->ClkSlow)
+        return;
+    d = V38xClkDivs(Ctx, &n);
+    for (i = 0; i < n; i++) {
+        WRITE_REGISTER_ULONG(&Ctx->Cru[d[i].Off / 4], ((ULONG)d[i].Mask << 16) | Ctx->ClkSaved[i]);
+        if ((READ_REGISTER_ULONG(&Ctx->Cru[d[i].Off / 4]) & d[i].Mask) != Ctx->ClkSaved[i])
+            V383_LOG("clock divider at CRU +0x%x did not take 0x%x", d[i].Off, Ctx->ClkSaved[i]);
+    }
+    Ctx->ClkSlow = FALSE;
+    KeStallExecutionProcessor(5);
+}
+
+/* The setting, handed to KMDF (refused: the decoder stays on, as with the
+ * setting 0), and the clock registers. */
+static VOID
+V383IdleInit(
+    _In_ PDEVICE_CONTEXT Ctx
+    )
+{
+    WDF_DEVICE_POWER_POLICY_IDLE_SETTINGS idle;
+    PHYSICAL_ADDRESS pa;
+    NTSTATUS status;
+
+    Ctx->IdleMs = v383_idle_ms(V383Setting(Ctx, L"IdlePowerDownMs", V383_IDLE_DEFAULT_MS));
+    WDF_DEVICE_POWER_POLICY_IDLE_SETTINGS_INIT(&idle, IdleCannotWakeFromS0);
+    idle.DxState = PowerDeviceD3;
+    idle.UserControlOfIdleSettings = IdleDoNotAllowUserControl;
+    idle.Enabled = Ctx->IdleMs ? WdfTrue : WdfFalse;
+    if (Ctx->IdleMs)
+        idle.IdleTimeout = Ctx->IdleMs;
+    status = WdfDeviceAssignS0IdleSettings(Ctx->Device, &idle);
+    if (!NT_SUCCESS(status)) {
+        V383_LOG("idle power-down refused: 0x%08x; the decoder stays on", status);
+        Ctx->IdleMs = 0;
+    }
+    if (Ctx->IdleMs && !Ctx->Cru) {
+        pa.QuadPart = Ctx->Ip == V38X_IP_VDPU383 ? R76_CRU_BASE : R88_CRU_BASE;
+        Ctx->Cru = (volatile ULONG *)MmMapIoSpaceEx(pa, PAGE_SIZE, PAGE_READWRITE | PAGE_NOCACHE);
+    }
+    V383Fact(Ctx, L"IdleStatus", (ULONG)status);
+    V383Fact(Ctx, L"IdleMsInUse", Ctx->IdleMs);
+}
+
 /* ---------------------------------------------------------- hardware */
 
 /*
@@ -1080,8 +1216,6 @@ V383EvtMmuDpc(
  * Parameters (Clk*, MHz) so a board session can check what the decoder
  * runs at without a debugger.
  */
-#define R88_CRU_BASE        0xFD7C0000ULL
-
 static ULONG
 R88PllMhz(_In_ volatile ULONG *Cru, _In_ ULONG Con0)
 {
@@ -1272,6 +1406,8 @@ V383EvtPrepareHardware(
         R88ReportAv1Clocks(ctx);
     ctx->IommuSetting = V383Setting(ctx, L"Iommu", 1);
     ctx->WakeBoost = V383Setting(ctx, L"WakeBoost", 1);
+    ctx->HungMs = V383Setting(ctx, L"HungPictureMs", V383_HUNG_DEFAULT_MS);
+    V383IdleInit(ctx);
 
     for (i = 0; i < WdfCmResourceListGetCount(ResourcesTranslated); i++) {
         PCM_PARTIAL_RESOURCE_DESCRIPTOR d = WdfCmResourceListGetDescriptor(ResourcesTranslated, i);
@@ -1366,6 +1502,13 @@ V383EvtReleaseHardware(
         ctx->WarmMappedIova = 0;
     }
     V383WarmupFree(ctx);
+    /* A device that goes away while idle (surprise removal) has no other D0
+     * entry: the next start must find the firmware's clocks. */
+    V38xClocksFull(ctx);
+    if (ctx->Cru) {
+        MmUnmapIoSpace((PVOID)ctx->Cru, PAGE_SIZE);
+        ctx->Cru = NULL;
+    }
     if (ctx->Regs) {
         MmUnmapIoSpace(ctx->Regs, ctx->RegBlock);
         ctx->Regs = NULL;
@@ -1386,8 +1529,15 @@ V383EvtD0Entry(
     PDEVICE_CONTEXT ctx = GetContext(Device);
 
     ULONG ver, mmu0, mmu1;
+    BOOLEAN idleWake = ctx->IdleExit;
+    LARGE_INTEGER t0, freq;
 
     UNREFERENCED_PARAMETER(PreviousState);
+
+    t0 = KeQueryPerformanceCounter(&freq);
+    ctx->IdleExit = FALSE;
+    ctx->Quiet = idleWake;
+    V38xClocksFull(ctx);
 
     /*
      * The first register read of the session. If PD_VDEC or the decoder's
@@ -1430,8 +1580,14 @@ V383EvtD0Entry(
     if (ctx->IommuSetting != 0 && ctx->Dom0.Dt) {
         BOOLEAN ok;
 
+        /* MmuLive under the lock: a buffer freed or taken back meanwhile
+         * must either be out of the tables before the TLB is emptied here,
+         * or empty it itself. The device's directory first: a session's may
+         * be freed before its next decode. */
         ExAcquireFastMutex(&ctx->MmuLock);
+        ctx->ActiveDom = &ctx->Dom0;
         ok = V383MmuEnable(ctx);
+        ctx->MmuLive = ok;
         ExReleaseFastMutex(&ctx->MmuLock);
         if (ctx->Ip == V38X_IP_VPU981) {
             V383Fact(ctx, L"MmuTlbArray", V981MmuRd(ctx, V981_MMU_TLB_ARRAY));
@@ -1447,7 +1603,6 @@ V383EvtD0Entry(
             V383MmuPagingOff(ctx, ctx->MmuBase[1]);
         }
         ctx->IommuOn = ok;
-        ctx->MmuLive = ok;
     } else {
         V383MmuPagingOff(ctx, ctx->MmuBase[0]);
         V383MmuPagingOff(ctx, ctx->MmuBase[1]);
@@ -1482,7 +1637,14 @@ V383EvtD0Entry(
      * connected here. On unless WarmupAtD0 = 0. */
     RtlZeroMemory(&ctx->Warm, sizeof(ctx->Warm));
     V383WarmupNow(ctx, L"D0Entry: warm-up decode");
-    V383Crumb(ctx, L"D0Entry: done");
+    ctx->Quiet = FALSE;
+    if (!idleWake) {
+        V383Crumb(ctx, L"D0Entry: done");
+    } else {
+        ctx->WakeUs = (ULONG)((KeQueryPerformanceCounter(NULL).QuadPart - t0.QuadPart) * 1000000 / freq.QuadPart);
+        if (ctx->IommuSetting != 0 && !ctx->IommuOn)
+            V383Crumb(ctx, L"D0Entry: IOMMU paging did not come back after an idle power-down");
+    }
     return STATUS_SUCCESS;
 }
 
@@ -1505,7 +1667,6 @@ V383EvtD0ExitPreInterrupts(
 {
     PDEVICE_CONTEXT ctx = GetContext(Device);
 
-    UNREFERENCED_PARAMETER(TargetState);
     ctx->InterruptsConnected = FALSE;
     /* rk_iommu_disable(); the tables and the mappings stay, and D0 entry
      * programs them again. IommuOn stays: buffers keep their IO addresses. */
@@ -1516,17 +1677,53 @@ V383EvtD0ExitPreInterrupts(
         V383MmuPagingOff(ctx, ctx->MmuBase[1]);
         ExReleaseFastMutex(&ctx->MmuLock);
     }
-    V383Crumb(ctx, L"D0Exit");
+    /* Idle, not on the way to sleep: one breadcrumb per start. It stays the
+     * last step if the decoder does not survive its way back. */
+    ctx->IdleExit = TargetState == WdfPowerDeviceD3 && WdfDeviceGetSystemPowerAction(Device) == PowerActionNone;
+    ctx->Quiet = ctx->IdleExit && ctx->IdleDowns != 0;
+    V383Crumb(ctx, ctx->IdleExit ? L"D0Exit: idle" : L"D0Exit");
+    ctx->Quiet = FALSE;
+    return STATUS_SUCCESS;
+}
+
+/* Interrupts are off: nothing reads the decoder's registers any more. The
+ * clocks stay as they are when the device stops for good (D3Final): the next
+ * start takes them as the firmware's. */
+NTSTATUS
+V383EvtD0Exit(
+    _In_ WDFDEVICE Device,
+    _In_ WDF_POWER_DEVICE_STATE TargetState
+    )
+{
+    PDEVICE_CONTEXT ctx = GetContext(Device);
+    WDFKEY key;
+
+    if (TargetState != WdfPowerDeviceD3 || !ctx->IdleMs)
+        return STATUS_SUCCESS;
+    V38xClocksSlow(ctx);
+    if (ctx->IdleExit) {
+        ctx->IdleDowns++;
+        /* not flushed: this happens at every pause */
+        if (V383OpenParams(ctx, KEY_WRITE, &key)) {
+            V383PutULong(key, L"IdlePowerDowns", ctx->IdleDowns);
+            V383PutULong(key, L"IdleWakeUs", ctx->WakeUs);
+            WdfRegistryClose(key);
+        }
+    }
     return STATUS_SUCCESS;
 }
 
 /* ---------------------------------------------------- decode gate */
 
+/* In a critical region: frees and imports hold the gate in the caller's own
+ * thread, and a thread suspended with it (Windows suspends the processes of
+ * Store apps, Media Player's too) would stop every decode of every process. */
 static VOID
 V383GateEnter(
     _In_ PDEVICE_CONTEXT Ctx
     )
 {
+    KeEnterCriticalRegion();
     (VOID)KeWaitForSingleObject(&Ctx->RunGate, Executive, KernelMode, FALSE, NULL);
 }
 
@@ -1536,6 +1733,7 @@ V383GateLeave(
     )
 {
     KeSetEvent(&Ctx->RunGate, IO_NO_INCREMENT, FALSE);
+    KeLeaveCriticalRegion();
 }
 
 /* One call to the exporter (vdpu383_import.h). Status stays
@@ -1581,7 +1779,80 @@ V383ImportRelease(
     (VOID)V383ExporterCall(VDPU383_IMPORT_OP_RELEASE, &r);
 }
 
+/* The entries of a buffer cleared, its IO addresses still reserved. */
+static VOID
+V383MmuDrop(
+    _In_ PDEVICE_CONTEXT Ctx,
+    _In_ PV383_ALLOC A
+    )
+{
+    ExAcquireFastMutex(&Ctx->MmuLock);
+    V383MmuClear(Ctx, A->Dom, A->Dma, (ULONG)(A->Size >> PAGE_SHIFT));
+    V383MmuZap(Ctx);
+    ExReleaseFastMutex(&Ctx->MmuLock);
+}
+
 /* ---------------------------------------------------- DMA buffers */
+
+/*
+ * The buffers mapped into a program, of every device. A handle can outlive
+ * the process that made the buffers (a child inherits it, or it was
+ * duplicated), and an address space that is gone must not be unmapped from.
+ * So the mappings of a process end with it (V383ProcessNotify), and the
+ * lock keeps the process there while somebody else unmaps.
+ */
+static WDFWAITLOCK V383MapLock;
+static LIST_ENTRY V383Maps;
+
+static VOID
+V383UnmapUser(
+    _In_ PV383_ALLOC A
+    )
+{
+    KAPC_STATE apc;
+    BOOLEAN attach;
+
+    WdfWaitLockAcquire(V383MapLock, NULL);
+    if (A->UserVa) {
+        RemoveEntryList(&A->MapLink);
+        attach = A->Process != PsGetCurrentProcess();
+        if (attach)
+            KeStackAttachProcess(A->Process, &apc);
+        MmUnmapLockedPages(A->UserVa, A->Mdl);
+        if (attach)
+            KeUnstackDetachProcess(&apc);
+        A->UserVa = NULL;
+    }
+    WdfWaitLockRelease(V383MapLock);
+}
+
+/* On the last thread of a process that ends, its address space still there. */
+VOID
+V383ProcessNotify(
+    _In_ HANDLE ParentId,
+    _In_ HANDLE ProcessId,
+    _In_ BOOLEAN Create
+    )
+{
+    PLIST_ENTRY e, next;
+
+    UNREFERENCED_PARAMETER(ParentId);
+    UNREFERENCED_PARAMETER(ProcessId);
+    if (Create)
+        return;
+    WdfWaitLockAcquire(V383MapLock, NULL);
+    for (e = V383Maps.Flink; e != &V383Maps; e = next) {
+        PV383_ALLOC a = CONTAINING_RECORD(e, V383_ALLOC, MapLink);
+
+        next = e->Flink;
+        if (a->UserVa && a->Process == PsGetCurrentProcess()) {
+            RemoveEntryList(&a->MapLink);
+            MmUnmapLockedPages(a->UserVa, a->Mdl);
+            a->UserVa = NULL;
+        }
+    }
+    WdfWaitLockRelease(V383MapLock);
+}
 
 static VOID
 V383FreeAlloc(
@@ -1589,24 +1860,18 @@ V383FreeAlloc(
     _In_ PV383_ALLOC A
     )
 {
-    KAPC_STATE apc;
-    BOOLEAN attach = (A->Process && A->Process != PsGetCurrentProcess());
-
     /* An import: out of the list already (under the decode gate), so no
-     * revoke reaches it; the exporter is told before the IO addresses go
-     * back to the pool. */
-    if (A->Import && A->Token)
+     * revoke reaches it. The entries go first (the exporter may reuse the
+     * pages once told), then the exporter is told, and only then do the IO
+     * addresses go back to the pool. */
+    if (A->Import && A->Token) {
+        V383MmuDrop(Ctx, A);
         V383ImportRelease(A->Token, A->Handle);
+    }
     /* the decoder loses the pages before anything else does */
     if (A->Iova && A->Dma)
         V383MmuUnmapRange(Ctx, A->Dom, A->Dma, A->Size);
-    if (A->UserVa && A->Mdl) {
-        if (attach)
-            KeStackAttachProcess(A->Process, &apc);
-        MmUnmapLockedPages(A->UserVa, A->Mdl);
-        if (attach)
-            KeUnstackDetachProcess(&apc);
-    }
+    V383UnmapUser(A);
     if (A->Mdl) {
         if (A->Iova) {
             MmFreePagesFromMdl(A->Mdl);
@@ -1714,8 +1979,8 @@ V383Alloc(
     if (size == 0 || size > 256u * 1024 * 1024)
         return STATUS_INVALID_PARAMETER;
 
-    /* At most V383_MAX_PER_FILE of decoder buffers per open handle: a
-     * 1080p H.264 decoder with 32 surfaces needs about 160 MiB. */
+    /* At most V383_MAX_PER_FILE of decoder buffers per open handle
+     * (vdpu383_check.h). */
     {
         PLIST_ENTRY e;
         SIZE_T held = 0;
@@ -1761,18 +2026,45 @@ V383Alloc(
     }
     a->Process = PsGetCurrentProcess();
     ObReferenceObject(a->Process);
+    WdfWaitLockAcquire(V383MapLock, NULL);
+    InsertTailList(&V383Maps, &a->MapLink);
+    WdfWaitLockRelease(V383MapLock);
     a->Owner = WdfRequestGetFileObject(Request);
 
+    /* Once in the list the buffer can be freed by another thread of the
+     * caller, so the answer is written first. This runs outside the queue
+     * and can meet the handle's cleanup: nothing goes into the list after
+     * that, or nobody would free it. */
     WdfWaitLockAcquire(Ctx->AllocLock, NULL);
-    a->Handle = ++Ctx->NextHandle;
-    InsertTailList(&Ctx->Allocs, &a->Link);
-    WdfWaitLockRelease(Ctx->AllocLock);
+    if (f->Closed) {
+        WdfWaitLockRelease(Ctx->AllocLock);
+        V383FreeAlloc(Ctx, a);
+        return STATUS_FILE_CLOSED;
+    }
+    /* the quota again: other threads may have allocated meanwhile */
+    {
+        PLIST_ENTRY e;
+        SIZE_T held = 0;
 
+        for (e = Ctx->Allocs.Flink; e != &Ctx->Allocs; e = e->Flink) {
+            PV383_ALLOC h = CONTAINING_RECORD(e, V383_ALLOC, Link);
+            if (h->Owner == a->Owner && !h->Import)
+                held += h->Size;
+        }
+        if (held + size > V383_MAX_PER_FILE) {
+            WdfWaitLockRelease(Ctx->AllocLock);
+            V383FreeAlloc(Ctx, a);
+            return STATUS_QUOTA_EXCEEDED;
+        }
+    }
+    a->Handle = ++Ctx->NextHandle;
     out->handle = a->Handle;
     out->dma = a->Dma;
     out->size = (ULONG)size;
     out->flags = a->Iova ? VDPU383_ALLOC_IOVA : 0;
     out->user_va = (ULONGLONG)(ULONG_PTR)a->UserVa;
+    InsertTailList(&Ctx->Allocs, &a->Link);
+    WdfWaitLockRelease(Ctx->AllocLock);
     *Info = sizeof(*out);
     return STATUS_SUCCESS;
 }
@@ -1825,6 +2117,7 @@ V383EvtFileCleanup(
     InitializeListHead(&mine);
     V383GateEnter(ctx);
     WdfWaitLockAcquire(ctx->AllocLock, NULL);
+    GetFileContext(FileObject)->Closed = TRUE;
     for (e = ctx->Allocs.Flink; e != &ctx->Allocs; e = next) {
         PV383_ALLOC a = CONTAINING_RECORD(e, V383_ALLOC, Link);
         next = e->Flink;
@@ -1956,7 +2249,8 @@ V383AddrCheck(
     for (e = ctx->Allocs.Flink; e != &ctx->Allocs; e = e->Flink) {
         PV383_ALLOC a = CONTAINING_RECORD(e, V383_ALLOC, Link);
         if (a->Owner == l->Fo && Addr >= a->Dma && (ULONG64)Addr < (ULONG64)a->Dma + a->Size)
-            return a->Dead ? V383_ADDR_DEAD : V383_ADDR_OK;
+            return !v383_buffer_usable(a->Iova, ctx->IommuOn) ? V383_ADDR_BAD :
+                   a->Dead ? V383_ADDR_DEAD : V383_ADDR_OK;
     }
     return V383_ADDR_BAD;
 }
@@ -2002,7 +2296,8 @@ V383RunGated(
     LARGE_INTEGER timeout, t0, t1, freq, tIn;
     NTSTATUS status, wait;
     BOOLEAN timedOut, faulted, didReset = FALSE;
-    ULONG r;
+    ULONG r, waitMs, streamLen;
+    ULONG64 luma;
 
     *Info = 0;
     tIn = KeQueryPerformanceCounter(&freq);
@@ -2012,12 +2307,11 @@ V383RunGated(
     status = WdfRequestRetrieveOutputBuffer(Request, sizeof(*out), (PVOID *)&out, NULL);
     if (!NT_SUCCESS(status))
         return status;
-    /* METHOD_BUFFERED: in and out are the same system buffer */
-    {
-        static VDPU383_RUN_IN copy;     /* the queue is sequential */
-        RtlCopyMemory(&copy, in, sizeof(copy));
-        in = &copy;
-    }
+    /* METHOD_BUFFERED: in and out are the same system buffer. The copy is
+     * the device's (the RK3588 has two of them, decoding at the same time)
+     * and the gate is held. */
+    RtlCopyMemory(&Ctx->RunIn, in, sizeof(Ctx->RunIn));
+    in = &Ctx->RunIn;
     if (f->Session)
         v383_session_sanitize_run(in);
     RtlZeroMemory(out, sizeof(*out));
@@ -2046,7 +2340,7 @@ V383RunGated(
 
     /* The directory with this file's buffers: a session's own, or the
      * device's (V383UseDomain does nothing when it is already in use). */
-    if (f->Session && !f->Dom) {
+    if (f->Session && (!f->Dom || !Ctx->IommuOn)) {
         out->result = VDPU383_RUN_BAD_ADDRESS;  /* IOMMU off: sessions never decode */
         return STATUS_SUCCESS;
     }
@@ -2060,6 +2354,11 @@ V383RunGated(
         V383_LOG("IOMMU paging found off before a decode; restoring");
         V383MmuRestore(Ctx);
     }
+    if (!v383_paging_ok(Ctx->IommuOn, Ctx->MmuLive && V38xMmuOn(Ctx))) {
+        V383_LOG("IOMMU paging is off; decode refused");
+        out->result = VDPU383_RUN_BUSY;
+        return STATUS_SUCCESS;
+    }
 
     Ctx->Runs++;
     if (Ctx->Runs == 1)
@@ -2069,6 +2368,7 @@ V383RunGated(
     Ctx->RunStatus = 0;
     Ctx->RunIsrQpc = 0;
     InterlockedExchange(&Ctx->RunMmuFaults, 0);
+    InterlockedExchange(&Ctx->MmuFaultBurst, 0);
     Ctx->RunFaultAddr = 0;
     Ctx->RunFaultStatus = 0;
 
@@ -2109,7 +2409,9 @@ V383RunGated(
         V383Wr(Ctx, V383_LINK_DEC_E, 1);
     }
 
-    timeout.QuadPart = -10000LL * (in->timeout_ms ? in->timeout_ms : 1000);
+    luma = v383_run_size(Ctx->Ip, in->regs, in->write_mask, &streamLen);
+    waitMs = v383_hung_ms(v383_run_timeout_ms(in->timeout_ms), Ctx->HungMs, luma, streamLen);
+    timeout.QuadPart = -10000LL * waitMs;
     wait = KeWaitForSingleObject(&Ctx->RunDone, Executive, KernelMode, FALSE, &timeout);
     t1 = KeQueryPerformanceCounter(NULL);
     __dsb(_ARM64_BARRIER_SY);
@@ -2204,15 +2506,37 @@ V383RunGated(
      * An interrupt taken just before the reset may still have its DPC
      * queued; drained here, it cannot complete the next run (mainline
      * "Handle interrupts without a current context" closes the same race
-     * between its watchdog and its interrupt thread).
+     * between its watchdog and its interrupt thread). The same when the
+     * wait ran out but the DPC had taken RunPending: it may not have set
+     * RunDone yet, and must not after the next run has cleared it.
      */
-    if (timedOut || faulted)
+    if (wait == STATUS_TIMEOUT || faulted)
         KeFlushQueuedDpcs();
     /* whether an IP reset undoes the warm-up is not known: run it again */
     if (didReset)
         V383WarmupNow(Ctx, L"Run: warm-up after the IP reset");
     if (faulted)
         V383Fact(Ctx, L"LastMmuFaultAddr", out->bad_reg);
+    /* Every failed run, and the run count and slowest run every 256 runs,
+     * in Device Parameters for a board with no debugger (RunFails,
+     * LastFail*, Runs, RunMaxUs, Timeouts). */
+    if (out->elapsed_us > Ctx->RunMaxUs)
+        Ctx->RunMaxUs = out->elapsed_us;
+    if (out->result != VDPU383_RUN_OK) {
+        Ctx->RunFails++;
+        V383Fact(Ctx, L"RunFails", Ctx->RunFails);
+        V383Fact(Ctx, L"LastFailResult", out->result);
+        V383Fact(Ctx, L"LastFailStatus", out->status);
+        V383Fact(Ctx, L"LastFailIrq", out->irq);
+        V383Fact(Ctx, L"LastFailUs", out->elapsed_us);
+        V383Fact(Ctx, L"LastFailWaitMs", waitMs);
+        V383Fact(Ctx, L"LastFailRun", Ctx->Runs);
+        V383Fact(Ctx, L"Timeouts", Ctx->Timeouts);
+    }
+    if ((Ctx->Runs & 255) == 0) {
+        V383Fact(Ctx, L"Runs", Ctx->Runs);
+        V383Fact(Ctx, L"RunMaxUs", Ctx->RunMaxUs);
+    }
     if (Ctx->Runs == 1) {
         V383Fact(Ctx, L"FirstRunResult", out->result);
         V383Fact(Ctx, L"FirstRunStatus", out->status);
@@ -2289,7 +2613,7 @@ V383ImportRevoke(
  * (0: a new import), LastImportPid, ImportFailures, Imports. Written for
  * the first 16 failures and every 64th after; PASSIVE_LEVEL, no lock held.
  */
-#define V383_IMPORT_STAGE_PARAMS        1   /* IOMMU off, token 0, pages 0 or over 256 MiB */
+#define V383_IMPORT_STAGE_PARAMS        1   /* IOMMU off, token 0, pages 0 or over 1 GiB */
 #define V383_IMPORT_STAGE_NOMEM         2   /* the PFN array or the record */
 #define V383_IMPORT_STAGE_HANDLE        3   /* refresh: no such import, another size, another token */
 #define V383_IMPORT_STAGE_IOVA          4   /* no free run of IO addresses */
@@ -2352,7 +2676,7 @@ V383Import(
     PPFN_NUMBER pfns;
     PLIST_ENTRY e;
     ULONG64 token;
-    ULONG pages, handle, stage = V383_IMPORT_STAGE_PARAMS;
+    ULONG pages, handle, cookie = 0, stage = V383_IMPORT_STAGE_PARAMS;
     BOOLEAN created = FALSE, imported = FALSE;
     NTSTATUS status;
 
@@ -2372,7 +2696,10 @@ V383Import(
         V383ImportNote(Ctx, stage, STATUS_NOT_SUPPORTED, pages, handle, &r);
         return STATUS_NOT_SUPPORTED;
     }
-    if (token == 0 || pages == 0 || pages > ((256u * 1024 * 1024) >> PAGE_SHIFT)) {
+    /* Up to 1 GiB: a player's whole picture pool is one texture array, and
+     * VLC's 4K pool (46 NV12 surfaces of 3840x2176) is 546 MiB; at 256 MiB
+     * every 4K picture fell back to a CPU copy (first picture after 4 s). */
+    if (token == 0 || pages == 0 || pages > ((1024u * 1024 * 1024) >> PAGE_SHIFT)) {
         V383ImportNote(Ctx, stage, STATUS_INVALID_PARAMETER, pages, handle, &r);
         return STATUS_INVALID_PARAMETER;
     }
@@ -2433,16 +2760,27 @@ V383Import(
             status = STATUS_INSUFFICIENT_RESOURCES;
             goto fail;
         }
+        /* as in V383Alloc: nothing is added once the handle is closed */
         WdfWaitLockAcquire(Ctx->AllocLock, NULL);
-        a->Handle = ++Ctx->NextHandle;
-        InsertTailList(&Ctx->Allocs, &a->Link);
+        if (!f->Closed) {
+            a->Handle = ++Ctx->NextHandle;
+            InsertTailList(&Ctx->Allocs, &a->Link);
+            created = TRUE;
+        }
         WdfWaitLockRelease(Ctx->AllocLock);
-        created = TRUE;
+        if (!created) {
+            V383MmuUnmapRange(Ctx, a->Dom, a->Dma, a->Size);
+            ExFreePoolWithTag(a, V383_POOL_TAG);
+            a = NULL;
+            status = STATUS_FILE_CLOSED;
+            goto fail;
+        }
     }
 
     r.Token = token;
     r.ProcessId = f->Session ? f->Pid : PsGetCurrentProcessId();
-    r.Cookie = a->Handle;
+    cookie = a->Handle;
+    r.Cookie = cookie;
     r.Revoke = V383ImportRevoke;
     r.RevokeContext = Ctx;
     r.Pfns = pfns;
@@ -2492,9 +2830,10 @@ fail:
     }
     V383GateLeave(Ctx);
     /* the exporter holds our revoke routine for this token: given back
-     * with no lock of ours held */
+     * with no lock of ours held. A refreshed import may be freed by now
+     * (it stays in the list), so only its number is used. */
     if (imported)
-        V383ImportRelease(token, a->Handle);
+        V383ImportRelease(token, cookie);
     if (created) {
         V383MmuUnmapRange(Ctx, a->Dom, a->Dma, a->Size);
         ExFreePoolWithTag(a, V383_POOL_TAG);
@@ -2657,6 +2996,7 @@ V383EvtIoDeviceControl(
         status = WdfRequestRetrieveOutputBuffer(Request, sizeof(*o), (PVOID *)&o, NULL);
         if (!NT_SUCCESS(status))
             break;
+        V383GateEnter(ctx);
         V383UseDomain(ctx, &ctx->Dom0);
         V383Crumb(ctx, L"IOCTL warm-up: starting");
         /* the warm-up masks the decoder interrupt (link 0x58 bit 15) and
@@ -2670,6 +3010,7 @@ V383EvtIoDeviceControl(
         V383Fact(ctx, L"WarmupStatus", o->status);
         V383Fact(ctx, L"WarmupTimedOut", o->timed_out);
         V383Crumb(ctx, L"IOCTL warm-up: returned");
+        V383GateLeave(ctx);
         info = sizeof(*o);
         break;
     }
@@ -2678,6 +3019,7 @@ V383EvtIoDeviceControl(
         status = WdfRequestRetrieveOutputBuffer(Request, sizeof(*o), (PVOID *)&o, NULL);
         if (!NT_SUCCESS(status))
             break;
+        V383GateEnter(ctx);
         if (ctx->InterruptsConnected)
             WdfInterruptAcquireLock(ctx->DecInterrupt);
         *o = V383IpReset(ctx);
@@ -2685,6 +3027,7 @@ V383EvtIoDeviceControl(
             WdfInterruptReleaseLock(ctx->DecInterrupt);
         V383MmuRestore(ctx);
         V383WarmupNow(ctx, L"IOCTL reset: warm-up after the IP reset");
+        V383GateLeave(ctx);
         info = sizeof(*o);
         break;
     }
@@ -2713,6 +3056,10 @@ V383EvtIoDeviceControl(
     case IOCTL_VDPU383_WRITE_REGS: {
         VDPU383_WRITE_REGS_IN *in;
         size_t len;
+        if (!v383_raw_write_ok(ctx->UserAccess)) {
+            status = STATUS_ACCESS_DENIED;
+            break;
+        }
         status = WdfRequestRetrieveInputBuffer(Request, sizeof(*in), (PVOID *)&in, &len);
         if (!NT_SUCCESS(status))
             break;
@@ -2802,6 +3149,7 @@ V383EvtDeviceAdd(
     pnp.EvtDeviceD0Entry = V383EvtD0Entry;
     pnp.EvtDeviceD0EntryPostInterruptsEnabled = V383EvtD0EntryPostInterrupts;
     pnp.EvtDeviceD0ExitPreInterruptsDisabled = V383EvtD0ExitPreInterrupts;
+    pnp.EvtDeviceD0Exit = V383EvtD0Exit;
     WdfDeviceInitSetPnpPowerEventCallbacks(DeviceInit, &pnp);
 
     WDF_FILEOBJECT_CONFIG_INIT(&fcfg, V383EvtFileCreate, V383EvtFileClose, V383EvtFileCleanup);
@@ -2874,6 +3222,16 @@ V383EvtDeviceCleanup(
     V383MmuTablesFree(GetContext((WDFDEVICE)Object));
 }
 
+/* Not called when DriverEntry fails. */
+VOID
+V383EvtDriverUnload(
+    _In_ WDFDRIVER Driver
+    )
+{
+    UNREFERENCED_PARAMETER(Driver);
+    (VOID)PsSetCreateProcessNotifyRoutine(V383ProcessNotify, TRUE);
+}
+
 NTSTATUS
 DriverEntry(
     _In_ PDRIVER_OBJECT DriverObject,
@@ -2881,7 +3239,15 @@ DriverEntry(
     )
 {
     WDF_DRIVER_CONFIG cfg;
+    NTSTATUS status;
 
+    InitializeListHead(&V383Maps);
     WDF_DRIVER_CONFIG_INIT(&cfg, V383EvtDeviceAdd);
-    return WdfDriverCreate(DriverObject, RegistryPath, WDF_NO_OBJECT_ATTRIBUTES, &cfg, WDF_NO_HANDLE);
+    cfg.EvtDriverUnload = V383EvtDriverUnload;
+    status = WdfDriverCreate(DriverObject, RegistryPath, WDF_NO_OBJECT_ATTRIBUTES, &cfg, WDF_NO_HANDLE);
+    if (NT_SUCCESS(status))
+        status = WdfWaitLockCreate(WDF_NO_OBJECT_ATTRIBUTES, &V383MapLock);
+    if (NT_SUCCESS(status))
+        status = PsSetCreateProcessNotifyRoutine(V383ProcessNotify, FALSE);
+    return status;
 }
