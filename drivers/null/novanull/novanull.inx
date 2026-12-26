@@ -1,0 +1,49 @@
+;
+; novanull.inf - names three devices of the Indiedroid Nova (RK3588S) that
+; Windows needs no driver for. It installs no driver: nothing is loaded and no
+; register is touched. Without it they are unknown devices (code 28).
+;
+;   ACPI\VEN_PRP&DEV_0001  \_SB.PINC       pin controller. The firmware sets the
+;                          pins. This form of the ID matches only a device whose
+;                          _HID is PRP0001; the I2C, GPIO and USB nodes carry
+;                          PRP0001 as a _CID, which Windows lists without VEN_.
+;   ACPI\HISI0031          \_SB UART2, the debug serial port. The inbox
+;                          serial.sys cannot drive its 32-bit registers.
+;   ACPI\AMZN0001          the registers of the PCIe controller. Windows reaches
+;                          PCIe through the MCFG window instead.
+;
+; From rk3576-null.inf of gahingwoo/woa-rockchip.
+; Copyright (c) 2026 Ga Hing Woo <gahing@gahingwoo.com>
+; Copyright (c) 2026, Notime2d8
+; SPDX-License-Identifier: GPL-2.0-only
+;
+
+[Version]
+Signature   = "$WINDOWS NT$"
+Class       = System
+ClassGuid   = {4d36e97d-e325-11ce-bfc1-08002be10318}
+Provider    = %ProviderName%
+DriverVer   =
+CatalogFile = novanull.cat
+PnpLockdown = 1
+
+[Manufacturer]
+%ProviderName% = Standard,NT$ARCH$.10.0...16299
+
+[Standard.NT$ARCH$.10.0...16299]
+%PINC.DeviceDesc%    = Null_Inst, ACPI\VEN_PRP&DEV_0001
+%UART2.DeviceDesc%   = Null_Inst, ACPI\HISI0031
+%PCIEDBI.DeviceDesc% = Null_Inst, ACPI\AMZN0001
+
+[Null_Inst.NT]
+; nothing to copy, nothing to register
+
+[Null_Inst.NT.Services]
+AddService = , %SPSVCINST_ASSOCSERVICE%
+
+[Strings]
+SPSVCINST_ASSOCSERVICE = 0x00000002
+ProviderName        = "Indiedroid Nova"
+PINC.DeviceDesc     = "RK3588 pin controller (managed by the firmware)"
+UART2.DeviceDesc    = "RK3588 debug serial port (not used by Windows)"
+PCIEDBI.DeviceDesc  = "RK3588 PCIe controller registers (not used by Windows)"
