@@ -1,0 +1,94 @@
+;
+; rtkh5bt-rtl8821cs.inf - Realtek RTL8821CS Bluetooth (Three-wire UART / H5) on the
+; RK3588S UART9 of the ameriDroid Indiedroid Nova
+;
+; Target: Windows 11 23H2 or later on ARM64. Binds ACPI\RKCP8821, which the
+; Nova firmware (edk2-rk3588, Platform/Ameridroid/IndiedroidNova/AcpiTables/
+; Bluetooth.asl) publishes as \_SB.BTH0 with UART9's registers and
+; interrupt and the BT_REG_ON (GPIO0_D4) and BT_WAKE (GPIO0_C6) GPIOs.
+; The driver runs the UART itself, needs rk3xgpio for the two GPIOs, loads
+; the controller's patch and config, and enumerates one child,
+; RTKH5BT\UART_H5 with the compatible ID MS_BTHX_BTHMINI, on which the
+; in-box bth.inf installs BthMini and the Windows Bluetooth stack.
+;
+; rtkh5bt.sys is the same driver as on the RG Vita Pro (work/drivers/build.py
+; packages it for each board with its own INF): its firmware table knows the RTL8821CS (LMP 0x8821, HCI revision 0x000C) and
+; the firmware paths come from the registry values below.
+;
+; The patch and config (rtl8821cs_fw.bin, rtl8821cs_config.bin) are
+; Realtek's, from linux-firmware rtl_bt/, redistributed under
+; LICENCE.rtlwifi_firmware.txt; they are copied to
+; %SystemRoot%\System32\drivers\rtl_bt.
+;
+; Derived from woa-rk3576 bcm4345bt.inf (Ga Hing Woo) by way of the
+; RG Vita Pro rtkh5bt.inf.
+; SPDX-License-Identifier: GPL-2.0-only
+;
+
+[Version]
+Signature   = "$WINDOWS NT$"
+Class       = System
+ClassGuid   = {4d36e97d-e325-11ce-bfc1-08002be10318}
+Provider    = %ProviderName%
+DriverVer   = 11/29/2026,0.1.0.1
+CatalogFile = rtkh5bt.cat
+PnpLockdown = 1
+
+[DestinationDirs]
+DefaultDestDir         = 13
+RTKH5BT_Firmware_Files = 12,rtl_bt
+
+[SourceDisksNames]
+1 = %DiskName%,,,""
+
+[SourceDisksFiles]
+rtkh5bt.sys          = 1
+rtl8821cs_fw.bin     = 1
+rtl8821cs_config.bin = 1
+
+[Manufacturer]
+%ProviderName% = Standard,NTARM64.10.0...16299
+
+[Standard.NTARM64.10.0...16299]
+%RTKH5BT.DeviceDesc% = RTKH5BT_Inst,ACPI\RKCP8821
+
+[RTKH5BT_Inst.NT]
+CopyFiles = RTKH5BT_CopyFiles,RTKH5BT_Firmware_Files
+
+[RTKH5BT_CopyFiles]
+rtkh5bt.sys
+
+[RTKH5BT_Firmware_Files]
+rtl8821cs_fw.bin
+rtl8821cs_config.bin
+
+[RTKH5BT_Inst.NT.HW]
+AddReg = RTKH5BT_Inst.NT.HW.AddReg
+
+[RTKH5BT_Inst.NT.HW.AddReg]
+; Defaults; the driver also uses these when the values are absent.
+HKR,,"UartClock",0x00010003,24000000
+HKR,,"FirmwarePath",0x00000002,"\SystemRoot\System32\drivers\rtl_bt\rtl8821cs_fw.bin"
+HKR,,"ConfigPath",0x00000002,"\SystemRoot\System32\drivers\rtl_bt\rtl8821cs_config.bin"
+
+[RTKH5BT_Inst.NT.Services]
+AddService = rtkh5bt,0x00000002,RTKH5BT_Service
+
+[RTKH5BT_Service]
+DisplayName   = %RTKH5BT.SvcDesc%
+ServiceType   = 1 ; SERVICE_KERNEL_DRIVER
+StartType     = 3 ; SERVICE_DEMAND_START
+ErrorControl  = 1 ; SERVICE_ERROR_NORMAL
+ServiceBinary = %13%\rtkh5bt.sys
+
+[RTKH5BT_Inst.NT.Wdf]
+KmdfService = rtkh5bt, RTKH5BT_wdfsect
+
+[RTKH5BT_wdfsect]
+KmdfLibraryVersion = 1.31
+
+[Strings]
+ProviderName        = "Indiedroid Nova test drivers"
+DiskName            = "RTL8821CS Bluetooth Installation Disk"
+RTKH5BT.DeviceDesc  = "Realtek RTL8821CS Bluetooth (UART H5)"
+RTKH5BT.SvcDesc     = "Realtek RTL8821CS Bluetooth UART H5 Driver"
