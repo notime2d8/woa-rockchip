@@ -363,6 +363,12 @@ static void TestEmmcRk3588(void)
           c->ParentHz[1] == 1500000000u && c->ParentHz[2] == 24000000u,
           "RK3588 gpll_cpll_24m_p");
     CHECK(!c->NoUhs, "RK3588 offers what RK3576 offers (same controller revision)");
+    CHECK(c->Hs200 && EmmcEntry(RkSocRk3576) && EmmcEntry(RkSocRk3576)->Hs200 &&
+          EmmcEntry(RkSocRk3566) && !EmmcEntry(RkSocRk3566)->Hs200,
+          "HS200 may be offered on RK3588 and RK3576 only");
+    CHECK(EmmcEntry(RkSocRk3576) &&
+          RkEmmcClockSelect(EmmcEntry(RkSocRk3576), 200000000) == 0xFF004400,
+          "RK3576 HS200 clock = CPLL / 5, as edk2-rk3576's Emmc.asl _DSM");
 
     /* Emmc.asl _DSM values */
     CHECK(RkEmmcClockSelect(c, 200000000) == 0xFF000500, "RK3588 200 MHz = GPLL / 6");
@@ -397,9 +403,9 @@ static void TestEarlierEntriesUnchanged(void)
 {
     static const RK_EMMC_SOC emmc[] = {
         { "RKCP0D40", RkSocRk3576, 0x2A330000ULL, 0x27200464ULL, 14, 2, 8, 6,
-          3, { 1188000000u, 1000000000u, 24000000u }, 2, 64, 0 },
+          3, { 1188000000u, 1000000000u, 24000000u }, 2, 64, 0, 0 },
         { "RKCP6D40", RkSocRk3566, 0xFE310000ULL, 0xFDD20170ULL, 12, 3, 0, 0,
-          6, { 24000000u, 200000000u, 150000000u, 100000000u, 50000000u, 375000u }, 5, 1, 1 },
+          6, { 24000000u, 200000000u, 150000000u, 100000000u, 50000000u, 375000u }, 5, 1, 1, 0 },
     };
     static const RK_MSHC_SOC mshc[] = {
         RK_MSHC_RK3576_SDMMC("RKCPFE2C"),
@@ -408,14 +414,15 @@ static void TestEarlierEntriesUnchanged(void)
         RK_MSHC_RK3576_SDIO("RKCPFE2D"),
         { "RKCP6E2C", RkSocRk3566, 0xFE2B0000ULL, 0, 0xFDD20178ULL, 8, 3, 0, 0,
           6, { 24000000u, 400000000u, 300000000u, 100000000u, 50000000u, 750000u }, 5, 1,
-          0xFDD20580ULL },
+          0xFDD20580ULL, 0 },
         { "RKCP6E2D", RkSocRk3566, 0xFE2C0000ULL, 1, 0xFDD20178ULL, 12, 3, 0, 0,
           6, { 24000000u, 400000000u, 300000000u, 100000000u, 50000000u, 750000u }, 5, 1,
-          0xFDD20588ULL },
+          0xFDD20588ULL, 0 },
     };
     static const SARADC_SOC adc[] = {
-        { "RKCP0ADC", RkSocRk3576, 0x2AE00000ULL, SaradcLayoutV2, 12, 8, 0x140 },
-        { "RKCP6ADC", RkSocRk3566, 0xFE720000ULL, SaradcLayoutV1, 10, 8, 0x10 },
+        /* the last three: this tree's controller reset (saradc_soc.h), not compared */
+        { "RKCP0ADC", RkSocRk3576, 0x2AE00000ULL, SaradcLayoutV2, 12, 8, 0x140, 0, 0, 0 },
+        { "RKCP6ADC", RkSocRk3566, 0xFE720000ULL, SaradcLayoutV1, 10, 8, 0x10, 0, 0, 0 },
     };
     unsigned int i, k;
 
@@ -467,8 +474,10 @@ static void TestEarlierEntriesUnchanged(void)
 
     /* The SD/SDIO role the driver sets before the HID is looked at. */
     CHECK(RkMshcSocIsSdioBase(0x2A320000ULL) && !RkMshcSocIsSdioBase(0x2A310000ULL) &&
-          RkMshcSocIsSdioBase(0xFE2C0000ULL) && !RkMshcSocIsSdioBase(0xFE2B0000ULL),
-          "IsSdioBase as before");
+          !RkMshcSocIsSdioBase(0xFE2B0000ULL) && RkMshcSocIsSdioBase(0xFE2D0000ULL),
+          "IsSdioBase where one SoC has the base");
+    /* The RK3566's SDIO controller and the RK3588's SD slot: the HID decides. */
+    CHECK(!RkMshcSocIsSdioBase(0xFE2C0000ULL), "IsSdioBase where two SoCs share the base");
 }
 
 /*
@@ -481,10 +490,25 @@ static void TestRk3588Refused(void)
 {
     unsigned int i;
 
-    CHECK(RkMshcSocFind("RKCPFE2C", 0xFE2C0000ULL) == 0, "RK3588 SD slot refused by dwcmshc");
-    CHECK(RkMshcSocFind("RKCPFE2D", 0xFE2D0000ULL) == 0, "RK3588 SDIO refused by dwcmshc");
+    /*
+     * dwcmshc takes the RK3588's SD slot and SDIO controller since the SiP
+     * path (rk_mshc_soc.h): through the firmware only, nothing in the CRU.
+     */
+    {
+        const RK_MSHC_SOC *sd = RkMshcSocFind("RKCPFE2C", 0xFE2C0000ULL);
+        const RK_MSHC_SOC *sdio = RkMshcSocFind("RKCPFE2D", 0xFE2D0000ULL);
+
+        CHECK(sd != 0 && sd->Soc == RkSocRk3588 && sd->Sip && !sd->IsSdio, "RK3588 SD slot");
+        CHECK(sdio != 0 && sdio->Soc == RkSocRk3588 && sdio->Sip && sdio->IsSdio, "RK3588 SDIO");
+        CHECK(RkMshcSocFind("RKCPFE2D", 0xFE2C0000ULL) == 0, "RK3588 SDIO HID at the SD slot");
+        CHECK(RkMshcSocFind("RKCPFE2C", 0xFE2D0000ULL) == 0, "RK3588 SD HID at the SDIO controller");
+    }
     for (i = 0; i < RK_MSHC_SOC_COUNT; i++) {
-        CHECK(RkMshcSocTable[i].Soc != RkSocRk3588, "no RK3588 MSHC entry");
+        const RK_MSHC_SOC *e = &RkMshcSocTable[i];
+        CHECK((e->Sip != 0) == (e->Soc == RkSocRk3588), "MSHC entry %u: SiP on the RK3588 only", i);
+        if (e->Sip) {
+            CHECK(e->ClkSelPa == 0 && e->PhasePa == 0, "MSHC entry %u: SiP maps no CRU register", i);
+        }
     }
     CHECK(SaradcSocFind("RKCP6ADC", 0xFEC10000ULL) == 0, "RK3566 HID at the RK3588 SARADC base");
     CHECK(SpiSocFind("RKCP3003", 0xFE470000ULL) == 0, "RK3588 I2S0 refused by rk3xspi");
@@ -492,7 +516,8 @@ static void TestRk3588Refused(void)
     CHECK(SpiSocFind("RKCP3003", 0xFEB00000ULL) == 0, "RK3588 SPI0 not claimed either");
 }
 
-/* rk3xspi: the five RK3576 SPI controllers of edk2-rk3576 Spi.asl. */
+/* rk3xspi: the five RK3576 SPI controllers of edk2-rk3576 Spi.asl, and the
+ * five of the RK3588 under their own HID (RKCP3007; mainline rk3588-base.dtsi). */
 static void TestSpi(void)
 {
     static const unsigned long long rk3576[] = {
@@ -502,14 +527,27 @@ static void TestSpi(void)
     unsigned long n;
     unsigned int i;
 
-    CHECK(SPI_SOC_COUNT == 5, "five SPI entries");
+    static const unsigned long long rk3588[] = {
+        0xFEB00000ULL, 0xFEB10000ULL, 0xFEB20000ULL, 0xFEB30000ULL, 0xFECB0000ULL
+    };
+
+    CHECK(SPI_SOC_COUNT == 10, "ten SPI entries");
     for (i = 0; i < 5; i++) {
         const SPI_SOC *e = SpiSocFind("RKCP3003", rk3576[i]);
         CHECK(e && e->Soc == RkSocRk3576, "RK3576 SPI%u", i);
     }
+    for (i = 0; i < 5; i++) {
+        const SPI_SOC *e = SpiSocFind("RKCP3007", rk3588[i]);
+        CHECK(e && e->Soc == RkSocRk3588, "RK3588 SPI%u", i);
+        CHECK(SpiSocFind("RKCP3003", rk3588[i]) == 0, "RK3588 SPI%u not under the RK3576 HID", i);
+        CHECK(SpiSocFind("RKCP3007", rk3576[i]) == 0, "RK3576 SPI%u not under the RK3588 HID", i);
+    }
+    CHECK(SpiSocFind("RKCP3007", 0xFE470000ULL) == 0, "RK3588 I2S0 is not an SPI controller");
     CHECK(SpiSocFind("RKCP3003", 0x2A340000ULL) == 0, "RK3576 SFC is not an SPI controller");
     n = Utf16(buf, 64, "ACPI\\RKCP3003\0*RKCP3003\0\0", 25);
     CHECK(RkSocMatchHid(buf, n, SpiSocHids, SPI_SOC_HID_COUNT) == 0, "RKCP3003 list");
+    n = Utf16(buf, 64, "ACPI\\RKCP3007\0*RKCP3007\0\0", 25);
+    CHECK(RkSocMatchHid(buf, n, SpiSocHids, SPI_SOC_HID_COUNT) == 1, "RKCP3007 list");
 }
 
 static void TestMshc(void)
@@ -586,8 +624,8 @@ static void TestMshc(void)
         CHECK(RkMshcSocFind("RKCP6E2C", 0xFE2C0000ULL) == 0, "RK3566 SD HID on sdmmc1");
         CHECK(RkMshcSocFind("RKCPFE2C", 0xFE2B0000ULL) == 0, "RK3576 HID at an RK3566 base");
         CHECK(RkMshcSocFind("RKCP6E2C", 0x2A310000ULL) == 0, "RK3566 HID at an RK3576 base");
-        CHECK(RkMshcSocIsSdioBase(0xFE2C0000ULL) && !RkMshcSocIsSdioBase(0xFE2B0000ULL),
-              "RK3566 SDIO base");
+        CHECK(sdio != 0 && sdio->IsSdio && sd != 0 && !sd->IsSdio, "RK3566 SDIO by its entry");
+        CHECK(!RkMshcSocIsSdioBase(0xFE2B0000ULL), "RK3566 SD base");
     }
 }
 
@@ -689,18 +727,22 @@ static void TestNoCrossSoc(void)
         } else if (e->Soc == RkSocRk3566) {
             CHECK(InRange(e->ClkSelPa, 0xFDD20000ULL, 0x1000) &&
                   InRange(e->PhasePa, 0xFDD20000ULL, 0x1000 - 8), "%s CRU", e->Hid);
+        } else if (e->Soc == RkSocRk3588) {
+            CHECK(e->Sip && e->ClkSelPa == 0 && e->PhasePa == 0, "%s: firmware calls only", e->Hid);
         } else {
             CHECK(0, "MSHC entry %u: SoC with no CRU range in this test", i);
         }
     }
-    /* A HID names one SoC only. */
+    /*
+     * A (HID, base) pair names one entry, and so one SoC. The HID alone does
+     * not: edk2-rk3588 uses the RK3576's HIDs at its own bases.
+     */
     for (i = 0; i < RK_MSHC_SOC_COUNT; i++) {
         unsigned int j;
-        for (j = 0; j < RK_MSHC_SOC_COUNT; j++) {
-            if (RkSocHidEqual(RkMshcSocTable[i].Hid, RkMshcSocTable[j].Hid)) {
-                CHECK(RkMshcSocTable[i].Soc == RkMshcSocTable[j].Soc, "%s: one SoC",
-                      RkMshcSocTable[i].Hid);
-            }
+        for (j = i + 1; j < RK_MSHC_SOC_COUNT; j++) {
+            CHECK(!(RkSocHidEqual(RkMshcSocTable[i].Hid, RkMshcSocTable[j].Hid) &&
+                    RkMshcSocTable[i].ControllerBase == RkMshcSocTable[j].ControllerBase),
+                  "MSHC entries %u and %u are the same pair", i, j);
         }
     }
     CHECK(strcmp(RkSocName(RkSocRk3566), "RK3566") == 0 &&
