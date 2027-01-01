@@ -36,13 +36,21 @@
  *
  * Both: the controller divides the CRU clock by two (RK3288_CLKGEN_DIV).
  *
- * RK3588: no entry, on purpose. edk2-rk3588 gives its SD slot RKCPFE2C at
- * 0xFE2C0000 (the RK3566 sdmmc1 base, under another HID), and is refused
- * here. Its card clock is SCMI_CCLK_SD in the secure CRU (mainline
- * rk3588-base.dtsi), which only EL3 can set, and its UHS-I signal voltage
- * is an RK806 rail; worproject's dwcmshc gets both from edk2-rk3588's BL31
- * through the Rockchip SiP SD/MMC service, so that driver is the one for
- * RK3588 boards.
+ * RK3588 (edk2-rk3588: RKCPFE2C SD slot at 0xFE2C0000, the RK3566 sdmmc1
+ * base under another HID; RKCPFE2D SDIO at 0xFE2D0000): Sip. The card
+ * clock is SCMI_CCLK_SD in the secure CRU (mainline rk3588-base.dtsi),
+ * which only EL3 can set, and the supply and UHS-I signal voltage are
+ * RK806 rails; edk2-rk3588's BL31 sets the rate and both regulators
+ * through the Rockchip SiP SD/MMC service (rk_sip_sdmmc.h), as
+ * worproject's dwcmshc does.
+ *   The SD slot's phases are written here: RK3588_SDMMC_CON0/1 (mainline
+ *   clk-rk3588.c), CRU 0xFD7C0000 + 0xC30, the RK3568's kind of register.
+ *   The service has a call for them too, but its arithmetic overflows above
+ *   82 MHz (52 ps * rate in 32 bits): at 198 MHz it set 147 delay elements
+ *   for 90 degrees instead of 24, so the sampling point was not where the
+ *   tuning put it. Whole 90 degree steps come out right.
+ *   The slot runs at 150 MHz at most, as in the Linux and Android board
+ *   files of the RK3588S boards.
  *
  * Copyright (c) 2026 Ga Hing Woo <gahing@gahingwoo.com>
  * SPDX-License-Identifier: GPL-2.0-only
@@ -70,16 +78,21 @@ typedef struct _RK_MSHC_SOC {
     unsigned int ParentHz[RK_MSHC_MAX_PARENTS];
     unsigned int SlowestMux;            /* when nothing is at or below the rate */
     unsigned int SlowestDiv;
-    unsigned long long PhasePa;         /* 0: phases in TIMING_CON0/1; else the
-                                           CRU drive register, sample at +4 */
+    unsigned long long PhasePa;         /* the CRU drive register, sample at +4;
+                                           0: phases in TIMING_CON0/1, or with
+                                           Sip through the firmware */
+    int Sip;                            /* clock and regulators through the
+                                           firmware; the fields from ClkSelPa
+                                           to SlowestDiv are unused */
+    unsigned int MaxCardKhz;            /* card clock limit, 0: none */
 } RK_MSHC_SOC;
 
 #define RK_MSHC_RK3576_SDMMC(_hid) \
     { _hid, RkSocRk3576, 0x2A310000ULL, 0, 0x272004A4ULL, 13, 2, 7, 6, \
-      3, { 1188000000u, 1000000000u, 24000000u }, 2, 64, 0 }
+      3, { 1188000000u, 1000000000u, 24000000u }, 2, 64, 0, 0, 0 }
 #define RK_MSHC_RK3576_SDIO(_hid) \
     { _hid, RkSocRk3576, 0x2A320000ULL, 1, 0x272004A0ULL, 6, 2, 0, 6, \
-      3, { 1188000000u, 1000000000u, 24000000u }, 2, 64, 0 }
+      3, { 1188000000u, 1000000000u, 24000000u }, 2, 64, 0, 0, 0 }
 #define RK_MSHC_RK356X_PARENTS \
     6, { 24000000u, 400000000u, 300000000u, 100000000u, 50000000u, 750000u }, 5, 1
 
@@ -89,12 +102,25 @@ static const RK_MSHC_SOC RkMshcSocTable[] = {
     RK_MSHC_RK3576_SDMMC("RKCPFE2D"),
     RK_MSHC_RK3576_SDIO("RKCPFE2D"),
     { "RKCP6E2C", RkSocRk3566, 0xFE2B0000ULL, 0, 0xFDD20178ULL, 8, 3, 0, 0,
-      RK_MSHC_RK356X_PARENTS, 0xFDD20580ULL },
+      RK_MSHC_RK356X_PARENTS, 0xFDD20580ULL, 0, 0 },
     { "RKCP6E2D", RkSocRk3566, 0xFE2C0000ULL, 1, 0xFDD20178ULL, 12, 3, 0, 0,
-      RK_MSHC_RK356X_PARENTS, 0xFDD20588ULL },
+      RK_MSHC_RK356X_PARENTS, 0xFDD20588ULL, 0, 0 },
+    { "RKCPFE2C", RkSocRk3588, 0xFE2C0000ULL, 0, 0, 0, 0, 0, 0, 0, { 0 }, 0, 0,
+      0xFD7C0C30ULL, 1, 150000 },
+    { "RKCPFE2D", RkSocRk3588, 0xFE2D0000ULL, 1, 0, 0, 0, 0, 0, 0, { 0 }, 0, 0, 0, 1, 0 },
 };
 
 #define RK_MSHC_SOC_COUNT   (sizeof(RkMshcSocTable) / sizeof(RkMshcSocTable[0]))
+
+/*
+ * The phase to ask the firmware for: its arithmetic is right only on whole
+ * 90 degree steps (above). Degrees is at most 270.
+ */
+static __inline unsigned int
+RkMshcSipPhase(unsigned int Degrees)
+{
+    return (Degrees + 45) / 90 * 90;
+}
 
 /* The HIDs the table knows, for RkSocMatchHid. */
 static const char *const RkMshcSocHids[] = { "RKCPFE2C", "RKCPFE2D", "RKCP6E2C", "RKCP6E2D" };
@@ -116,21 +142,27 @@ RkMshcSocFind(const char *Hid, unsigned long long Base)
 }
 
 /*
- * Is Base the SDIO (Wi-Fi) controller of any SoC in the table? Known before
- * the HID is looked at, for what is set up first; the (HID, base) entry
- * decides afterwards. RK3576: 0x2A320000, as this driver has always said.
+ * Is Base the SDIO (Wi-Fi) controller of every SoC in the table that has a
+ * controller there? Known before the HID is looked at, for what is set up
+ * first; the (HID, base) entry decides afterwards. RK3576: 0x2A320000, as
+ * this driver has always said. 0xFE2C0000 is the RK3566's SDIO controller
+ * and the RK3588's SD slot: not known yet, so 0.
  */
 static __inline int
 RkMshcSocIsSdioBase(unsigned long long Base)
 {
     unsigned int i;
+    int found = 0;
 
     for (i = 0; i < RK_MSHC_SOC_COUNT; i++) {
         if (RkMshcSocTable[i].ControllerBase == Base) {
-            return RkMshcSocTable[i].IsSdio;
+            if (!RkMshcSocTable[i].IsSdio) {
+                return 0;
+            }
+            found = 1;
         }
     }
-    return 0;
+    return found;
 }
 
 /*

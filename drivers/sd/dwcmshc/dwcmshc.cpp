@@ -34,6 +34,7 @@ Environment:
 #include <ntstrsafe.h>
 
 #include "rockchip_ops.h"
+#include "mshc_sdio_logic.h"
 
 //
 // Configuration variables used by tracing macros.
@@ -73,6 +74,85 @@ MshcDriverUnload(
 }
 
 //
+// sdport's IRP_MJ_PNP routine, chained from MshcDispatchPnp, and whether this
+// driver has an SDIO controller (set by MshcSlotInitialize, never cleared).
+//
+static PDRIVER_DISPATCH gSdportDispatchPnp;
+static volatile LONG gSdioController;
+
+static __drv_dispatchType(IRP_MJ_PNP) DRIVER_DISPATCH MshcDispatchPnp;
+
+//
+// GUID_REENUMERATE_SELF_INTERFACE_STANDARD and
+// GUID_DEVICE_RESET_INTERFACE_STANDARD (wdmguid.h), without wdmguid.lib.
+//
+static const GUID MshcGuidReenumerateSelf =
+    { 0x2aeb0243, 0x6a6e, 0x486b, { 0x82, 0xfc, 0xd8, 0x15, 0xf6, 0xb9, 0x70, 0x06 } };
+static const GUID MshcGuidDeviceReset =
+    { 0x649fdf26, 0x3bc0, 0x4813, { 0xad, 0x24, 0x7e, 0x0c, 0x1e, 0xda, 0x3f, 0xa3 } };
+
+//
+// sdport hands out these two interfaces for the child devices of a slot, but
+// the InterfaceDereference of both frees the wrong address (the allocation
+// less 0x18): bug check 0xC2 as soon as the child's driver lets go of the
+// interface. KMDF asks for the first for every function device and releases it
+// on IRP_MN_REMOVE_DEVICE; NetAdapterCx does the same with the second for a
+// network adapter. So a driver of an SDIO function that fails to start, is
+// updated or is disabled takes Windows down (sdport.sys 10.0.26100, seen on
+// the Indiedroid Nova with its Wi-Fi driver). Both interfaces are optional:
+// answer as a bus driver without them.
+//
+// Only in a driver that has an SDIO controller. The crash has not been seen
+// with a memory card, and what the disk Windows boots from asks sdport for
+// stays as it is.
+//
+// And a running controller is not given up. On its removal sdport disconnects
+// the interrupt, then takes the device out of the power framework, which
+// wakes an idle device once more, and sdport's callbacks for that hand the
+// interrupt object that is gone to KeSynchronizeExecution: bug check 0xA
+// (sdport.sys 10.0.22621 and 10.0.26100). When the controller itself is asked,
+// refuse: Windows then carries a driver update or a disable out at the next
+// start. A card in the slot can still be removed.
+//
+_Use_decl_annotations_
+static
+NTSTATUS
+MshcDispatchPnp(
+    PDEVICE_OBJECT DeviceObject,
+    PIRP Irp
+    )
+{
+    PIO_STACK_LOCATION Stack = IoGetCurrentIrpStackLocation(Irp);
+
+    if (((Stack->MinorFunction == IRP_MN_QUERY_REMOVE_DEVICE) ||
+         (Stack->MinorFunction == IRP_MN_QUERY_STOP_DEVICE)) &&
+        ((DeviceObject->Flags & DO_BUS_ENUMERATED_DEVICE) == 0)) {
+
+        Irp->IoStatus.Status = STATUS_UNSUCCESSFUL;
+        IoCompleteRequest(Irp, IO_NO_INCREMENT);
+        return STATUS_UNSUCCESSFUL;
+    }
+
+    if ((Stack->MinorFunction == IRP_MN_QUERY_INTERFACE) &&
+        (InterlockedCompareExchange(&gSdioController, 0, 0) != 0) &&
+        ((DeviceObject->Flags & DO_BUS_ENUMERATED_DEVICE) != 0) &&
+        (Stack->Parameters.QueryInterface.InterfaceType != NULL) &&
+        (IsEqualGUID(*Stack->Parameters.QueryInterface.InterfaceType, MshcGuidReenumerateSelf) ||
+         IsEqualGUID(*Stack->Parameters.QueryInterface.InterfaceType, MshcGuidDeviceReset))) {
+
+        //
+        // Not handled: the status stays what the upper drivers left in it.
+        //
+        NTSTATUS Status = Irp->IoStatus.Status;
+
+        IoCompleteRequest(Irp, IO_NO_INCREMENT);
+        return Status;
+    }
+
+    return gSdportDispatchPnp(DeviceObject, Irp);
+}
+
+//
 // Supported controllers
 //
 static MSHC_PLATFORM_DRIVER_DATA SupportedPlatforms[] = {
@@ -92,6 +172,174 @@ static MSHC_PLATFORM_DRIVER_DATA SupportedPlatforms[] = {
 
 #define MSHC_PLATFORM_INFO_LIST_DRIVER_EXT_ID (PVOID)1
 
+//
+// sdport reads two per-command flag tables, SdCmdFlags and SdAppCmdFlags,
+// from <service key>\Parameters in SdPortInitialize; the INF writes them.
+// A missing value leaves its table all zero, and sdport then refuses every
+// device command the card's storage driver (sdstor) sends with
+// STATUS_ACCESS_DENIED: no command has SDCMDF_VALID_FOR_MEMORY. On the slot
+// Windows boots from that is bugcheck 0x7B INACCESSIBLE_BOOT_DEVICE, whatever
+// the version of this driver. (RG Vita Pro, November 30 2026: an install
+// script recreated Parameters with PowerShell's New-Item -Force, which
+// empties an existing key.)
+//
+// So before sdport reads them, put the INF's tables back when either value
+// is missing or isn't usable binary data, and record which ones in
+// Parameters\CmdFlagsRepaired (bit 0 SdCmdFlags, bit 1 SdAppCmdFlags).
+// Values that are present are left alone, and nothing is written when both
+// are there. Not in crashdump mode, which runs at raised IRQL and doesn't
+// read the registry.
+//
+// The tables below are the INF's (dwcmshc.inx, DWCMSHC_ServiceReg): pairs of
+// command index and SDCMDF_* flags.
+//
+static const UCHAR MshcDefaultSdCmdFlags[] = {
+    0x05, 0x01, 0x06, 0x01, 0x08, 0x11, 0x09, 0x19, 0x0A, 0x19, 0x0D, 0x11,
+    0x10, 0x01, 0x11, 0x01, 0x12, 0x01, 0x17, 0x01, 0x18, 0x05, 0x19, 0x05,
+    0x1A, 0x01, 0x1B, 0x01, 0x1C, 0x01,
+    0x20, 0x05, 0x21, 0x05, 0x26, 0x05,
+    0x2A, 0x01,
+    0x34, 0x02, 0x35, 0x02,
+    0x37, 0x01, 0x38, 0x01,
+    0x22, 0x01, 0x23, 0x05, 0x24, 0x01, 0x25, 0x01,
+};
+
+static const UCHAR MshcDefaultSdAppCmdFlags[] = {
+    0x06, 0x01, 0x0D, 0x01, 0x16, 0x01, 0x17, 0x01, 0x33, 0x01,
+    0x12, 0x01, 0x19, 0x01, 0x1A, 0x01, 0x26, 0x01, 0x2B, 0x01,
+    0x2C, 0x01, 0x2D, 0x01, 0x2E, 0x01, 0x2F, 0x01, 0x30, 0x01, 0x31, 0x01,
+};
+
+//
+// TRUE if ValueName under Key holds REG_BINARY data of a whole number of
+// (command, flags) pairs.
+//
+INIT_CODE_SEG
+static
+BOOLEAN
+MshcCommandFlagsPresent(
+    _In_ HANDLE Key,
+    _In_ PCWSTR ValueName
+    )
+{
+    struct {
+        KEY_VALUE_PARTIAL_INFORMATION Info;
+        UCHAR Room[16];
+    } Value;
+    UNICODE_STRING Name;
+    ULONG Length = 0;
+    NTSTATUS Status;
+
+    RtlZeroMemory(&Value, sizeof(Value));
+    RtlInitUnicodeString(&Name, ValueName);
+
+    //
+    // A table longer than the buffer comes back as STATUS_BUFFER_OVERFLOW
+    // with Type and DataLength filled in, which is all that is checked.
+    //
+    Status = ZwQueryValueKey(Key, &Name, KeyValuePartialInformation, &Value, sizeof(Value), &Length);
+    if (!NT_SUCCESS(Status) && (Status != STATUS_BUFFER_OVERFLOW)) {
+        return FALSE;
+    }
+
+    return (Value.Info.Type == REG_BINARY) &&
+           (Value.Info.DataLength >= 2) &&
+           ((Value.Info.DataLength % 2) == 0);
+}
+
+INIT_CODE_SEG
+static
+VOID
+MshcEnsureSdportCommandFlags(
+    _In_ PUNICODE_STRING RegistryPath
+    )
+{
+    static const struct {
+        PCWSTR Name;
+        const UCHAR *Data;
+        ULONG Size;
+    } Tables[] = {
+        { L"SdCmdFlags", MshcDefaultSdCmdFlags, sizeof(MshcDefaultSdCmdFlags) },
+        { L"SdAppCmdFlags", MshcDefaultSdAppCmdFlags, sizeof(MshcDefaultSdAppCmdFlags) },
+    };
+    OBJECT_ATTRIBUTES Attributes;
+    UNICODE_STRING Name;
+    HANDLE ServiceKey = NULL;
+    HANDLE ParametersKey = NULL;
+    ULONG Repaired = 0;
+    ULONG Index;
+    NTSTATUS Status;
+
+    if ((RegistryPath == NULL) || (RegistryPath->Length == 0)) {
+        return;
+    }
+
+    InitializeObjectAttributes(
+        &Attributes,
+        RegistryPath,
+        OBJ_KERNEL_HANDLE | OBJ_CASE_INSENSITIVE,
+        NULL,
+        NULL);
+
+    Status = ZwOpenKey(&ServiceKey, KEY_READ, &Attributes);
+    if (!NT_SUCCESS(Status)) {
+        return;
+    }
+
+    RtlInitUnicodeString(&Name, L"Parameters");
+    InitializeObjectAttributes(
+        &Attributes,
+        &Name,
+        OBJ_KERNEL_HANDLE | OBJ_CASE_INSENSITIVE,
+        ServiceKey,
+        NULL);
+
+    Status = ZwCreateKey(
+        &ParametersKey,
+        KEY_QUERY_VALUE | KEY_SET_VALUE,
+        &Attributes,
+        0,
+        NULL,
+        REG_OPTION_NON_VOLATILE,
+        NULL);
+
+    if (NT_SUCCESS(Status)) {
+        for (Index = 0; Index < ARRAYSIZE(Tables); Index++) {
+            if (MshcCommandFlagsPresent(ParametersKey, Tables[Index].Name)) {
+                continue;
+            }
+
+            RtlInitUnicodeString(&Name, Tables[Index].Name);
+            Status = ZwSetValueKey(
+                ParametersKey,
+                &Name,
+                0,
+                REG_BINARY,
+                (PVOID)Tables[Index].Data,
+                Tables[Index].Size);
+
+            if (NT_SUCCESS(Status)) {
+                Repaired |= 1UL << Index;
+            }
+        }
+
+        if (Repaired != 0) {
+            RtlInitUnicodeString(&Name, L"CmdFlagsRepaired");
+            (VOID)ZwSetValueKey(ParametersKey, &Name, 0, REG_DWORD, &Repaired, sizeof(Repaired));
+
+            MSHC_LOG_ERROR(
+                DriverLogHandle,
+                NULL,
+                "Parameters lacked sdport command flags; restored the INF tables (mask 0x%x)",
+                Repaired);
+        }
+
+        ZwClose(ParametersKey);
+    }
+
+    ZwClose(ServiceKey);
+}
+
 _Use_decl_annotations_
 INIT_CODE_SEG
 NTSTATUS
@@ -109,7 +357,11 @@ DriverEntry(
     if (KeGetCurrentIrql() >= DISPATCH_LEVEL) {
         gCrashdumpMode = TRUE;
     } else {
-        ExInitializeDriverRuntime(0);
+        //
+        // Non-executable pool for NonPagedPool allocations (POOL_NX_OPTIN=1
+        // in the build): 0 here left them executable.
+        //
+        ExInitializeDriverRuntime(DrvRtPoolNxOptIn);
 
         //
         // Allocate a driver extension for the list of platform infos, so it can be
@@ -159,6 +411,11 @@ DriverEntry(
         WPP_CONTROL(WPP_BIT_DEFAULT).AutoLogVerboseEnabled = TRUE;
         WPP_CONTROL(WPP_BIT_ENTEREXIT).AutoLogVerboseEnabled = TRUE;
 #endif
+
+        //
+        // Before SdPortInitialize reads them.
+        //
+        MshcEnsureSdportCommandFlags(RegistryPath);
     }
 
     MSHC_LOG_TRACE(
@@ -206,6 +463,13 @@ DriverEntry(
         //
         gSdportDriverUnload = DriverObject->DriverUnload;
         DriverObject->DriverUnload = MshcDriverUnload;
+
+        //
+        // Keep sdport's two broken interfaces away from SDIO functions, and
+        // sdport from removing a running controller.
+        //
+        gSdportDispatchPnp = DriverObject->MajorFunction[IRP_MJ_PNP];
+        DriverObject->MajorFunction[IRP_MJ_PNP] = MshcDispatchPnp;
     }
 
     if (!NT_SUCCESS(Status)) {
@@ -277,6 +541,38 @@ MshcGetSlotCapabilities(
                   sizeof(MshcExtension->Capabilities));
 }
 
+//
+// Error log (see ErrLog in dwcmshc.h).  Any IRQL.
+//
+static
+VOID
+MshcErrLogAdd(
+    _In_ PMSHC_EXTENSION MshcExtension,
+    _In_ ULONG Kind,
+    _In_ ULONG Cmd,
+    _In_ ULONG Arg,
+    _In_ ULONG Status
+    )
+{
+    LONG Slot = (InterlockedIncrement(&MshcExtension->ErrLog.Next) - 1) & 15;
+
+    MshcExtension->ErrLog.Ring[Slot].UptimeMs = (ULONG)(KeQueryInterruptTime() / 10000ULL);
+    MshcExtension->ErrLog.Ring[Slot].Kind = Kind;
+    MshcExtension->ErrLog.Ring[Slot].Cmd = Cmd;
+    MshcExtension->ErrLog.Ring[Slot].Arg = Arg;
+    MshcExtension->ErrLog.Ring[Slot].Status = Status;
+    MshcExtension->ErrLog.Ring[Slot].Errors = MshcExtension->CurrentErrors;
+    MshcExtension->ErrLog.Ring[Slot].Rintsts =
+        (MshcExtension->BaseAddress != NULL) ? MshcReadRegister(MshcExtension, MSHC_RINTSTS) : 0;
+    MshcExtension->ErrLog.Ring[Slot].ClockKhz = MshcExtension->BusFrequencyKhz;
+}
+
+//
+// Request watchdog (defined before MshcSlotIssueRequest).
+//
+static VOID MshcWatchdogInit(_In_ PMSHC_EXTENSION MshcExtension);
+static VOID MshcWatchdogStop(_In_ PMSHC_EXTENSION MshcExtension);
+
 _Use_decl_annotations_
 NTSTATUS
 MshcSlotInitialize(
@@ -295,6 +591,8 @@ MshcSlotInitialize(
     PMSHC_PLATFORM_DRIVER_DATA PlatformDriverData;
     PSDPORT_CAPABILITIES Capabilities;
     ULONG HconReg;
+
+    UNREFERENCED_PARAMETER(Length);     // only logged
 
     MSHC_LOG_ENTER(DriverLogHandle, NULL, "()");
 
@@ -342,6 +640,25 @@ MshcSlotInitialize(
             MshcExtension->Xfer.TickFrequency = Frequency.QuadPart;
         }
         MshcSdioDiagInit(MshcExtension, MiniportFdo);
+
+        // Live bus state record (BusState\<base>), best effort.
+        MshcBusStateInit(MshcExtension, MiniportFdo);
+
+        // Request watchdog (on unless Parameters\RequestWatchdog is 0).
+        MshcWatchdogInit(MshcExtension);
+
+        // Card clock cap for this slot, Parameters\MaxClockKhz<base>
+        // (MaxClockKhz2A310000 and MaxClockKhz2A320000 on RK3576).
+        {
+            WCHAR Name[24];
+
+            (VOID)RtlStringCchPrintfW(Name, ARRAYSIZE(Name), L"MaxClockKhz%08X",
+                                      (ULONG)PhysicalBase.QuadPart);
+            MshcExtension->MaxClockKhz = MshcReadParameter(Name, 0);
+        }
+        if ((MshcExtension->MaxClockKhz != 0) && (MshcExtension->MaxClockKhz < 400)) {
+            MshcExtension->MaxClockKhz = 400;
+        }
 
     } else {
         //
@@ -408,6 +725,18 @@ MshcSlotInitialize(
                       sizeof(MSHC_PLATFORM_INFO));
         MshcExtension->PlatformInfo = &MshcExtension->PlatformInfoCopy;
         PlatformCapabilities = &MshcExtension->PlatformInfo->Capabilities;
+
+        //
+        // IsSdio comes from the controller's address. On the RG Vita Pro
+        // that controller is the TF2 card slot, which the firmware marks
+        // "no-sdio": treat it as an SD slot (no SDIO breadcrumbs, which
+        // flush the SYSTEM hive several times a second, and clock
+        // auto-gating on). Its card clock is still CCLK_SRC_SDIO (the
+        // RkMshcSocTable entry for its base).
+        //
+        if (MshcExtension->IsSdio && PlatformCapabilities->NoSdio) {
+            MshcExtension->IsSdio = FALSE;
+        }
     }
 
     if (!CrashdumpMode) {
@@ -456,7 +785,15 @@ MshcSlotInitialize(
         }
         goto Exit;
     }
-    MshcExtension->IsSdio = (BOOLEAN)(MshcExtension->RkMshc->IsSdio != 0);
+    //
+    // The table says which controller carries SDIO; the firmware's "no-sdio"
+    // (the RG Vita Pro's TF2 card slot, see above) still makes it an SD slot.
+    //
+    MshcExtension->IsSdio = (BOOLEAN)((MshcExtension->RkMshc->IsSdio != 0) &&
+                                      !PlatformCapabilities->NoSdio);
+    if (MshcExtension->IsSdio) {
+        InterlockedExchange(&gSdioController, 1);
+    }
 
     //
     // Get supported platform operations.
@@ -555,9 +892,10 @@ MshcSlotInitialize(
     // register reads (SCR, SD status, CMD6 switch status, CMD53 byte reads
     // of a few words) are PIO, and every block transfer is IDMAC.
     //
-    // The SDIO controller keeps the same split: what the Wi-Fi driver moves
-    // through CMD53 is padded to whole words (bcmwlsdio), and its bring-up
-    // ran with this setting.
+    // The SDIO controller keeps the same split. PIO takes any CMD53 byte count
+    // (MshcStartPioTransfer); above the threshold a transfer must be whole
+    // words, which the IDMAC needs, and what the Wi-Fi drivers move there is
+    // (bcmwlsdio pads, rtw88 aligns). MshcIdmacAppend refuses anything else.
     //
     Capabilities->PioTransferMaxThreshold = 64;
     Capabilities->Flags.UsePioForRead = TRUE;
@@ -602,7 +940,8 @@ MshcSlotInitialize(
     //
     Capabilities->Supported.TuningForSDR50 = 0;
 
-    if (!PlatformCapabilities->No18vRegulator) {
+    if (!PlatformCapabilities->No18vRegulator &&
+        !PlatformCapabilities->FixedIoVoltage) {
         Capabilities->Supported.SignalingVoltage18V = 1;
     }
 
@@ -633,6 +972,7 @@ MshcSlotInitialize(
     //
     // Make sure to start from a fresh state.
     //
+    KeInitializeSpinLock(&MshcExtension->InterruptMaskLock);
     MshcResetHost(MshcExtension, SdResetTypeAll);
 
 Exit:
@@ -646,6 +986,158 @@ Exit:
     MSHC_LOG_EXIT(DriverLogHandle, NULL, "()");
 
     return STATUS_SUCCESS;
+}
+
+//
+// Diagnostic only: note what the bus operation that just ran left behind,
+// for the BusState registry record (sdiodiag.cpp writes it from a work item).
+// Four reads of this controller's own configuration registers (CLKDIV,
+// CLKENA, CTYPE, UHS_REG: plain read/write registers, none clears on read)
+// and one of the card clock's CRU register; no register write, no wait, no
+// allocation, and nothing the driver acts on.  The registers are read only
+// after the operations in which the driver has just accessed the controller
+// itself, so the record never touches hardware at a moment the driver would
+// not have.  Does nothing in crashdump mode or when the record is off.
+//
+static
+VOID
+MshcBusStateRecord(
+    _In_ PMSHC_EXTENSION MshcExtension,
+    _In_ PSDPORT_BUS_OPERATION BusOperation,
+    _In_ NTSTATUS Status
+    )
+{
+    ULONG SourceHz = 0;
+    ULONG CruClkSel = 0;
+    ULONG Divider;
+    BOOLEAN Changed = FALSE;
+    BOOLEAN ReadBack = TRUE;
+
+    if (gCrashdumpMode || (MshcExtension->Bus.WorkItem == NULL)) {
+        return;
+    }
+
+    MshcExtension->Bus.LastOpType = (ULONG)BusOperation->Type;
+    MshcExtension->Bus.LastOpStatus = (ULONG)Status;
+
+    switch (BusOperation->Type) {
+    case SdSetClock:
+        MshcExtension->Bus.RequestedClockKhz = BusOperation->Parameters.FrequencyKhz;
+        if (NT_SUCCESS(Status)) {
+            InterlockedIncrement(&MshcExtension->Bus.ClockSets);
+            Changed = TRUE;
+        }
+        break;
+
+    case SdSetBusWidth:
+        if (NT_SUCCESS(Status)) {
+            InterlockedIncrement(&MshcExtension->Bus.WidthSets);
+            Changed = TRUE;
+        }
+        break;
+
+    case SdSetBusSpeed:
+        MshcExtension->Bus.RequestedSpeed = (ULONG)BusOperation->Parameters.BusSpeed;
+        if (NT_SUCCESS(Status)) {
+            InterlockedIncrement(&MshcExtension->Bus.SpeedSets);
+            Changed = TRUE;
+        }
+        break;
+
+    case SdSetSignalingVoltage:
+        MshcExtension->Bus.RequestedVoltage = (ULONG)BusOperation->Parameters.SignalingVoltage;
+        if (NT_SUCCESS(Status)) {
+            InterlockedIncrement(&MshcExtension->Bus.VoltageSwitches);
+            Changed = TRUE;
+        }
+        break;
+
+    case SdExecuteTuning:
+        //
+        // MshcExecuteTuning keeps the tuning counters itself, so a retune
+        // after CRC errors (from MshcResetHost) is counted too.
+        //
+        if (NT_SUCCESS(Status)) {
+            Changed = TRUE;
+        }
+        break;
+
+    case SdResetHost:
+    case SdSetVoltage:
+        break;
+
+    default:
+        //
+        // The driver does nothing for these, so neither does the record.
+        //
+        ReadBack = FALSE;
+        break;
+    }
+
+    if (Changed) {
+        InterlockedIncrement(&MshcExtension->Bus.Changes);
+    }
+
+    //
+    // STATUS_NOT_SUPPORTED is this driver's answer to the operations it has
+    // nothing to do for (SdResetHw, SdSetPower, SdSetDriveStrength...).
+    //
+    if (!NT_SUCCESS(Status) && (Status != STATUS_NOT_SUPPORTED)) {
+        InterlockedIncrement(&MshcExtension->Bus.Failures);
+        MshcExtension->Bus.LastFailedOpType = (ULONG)BusOperation->Type;
+        MshcExtension->Bus.LastFailedOpStatus = (ULONG)Status;
+    }
+
+    if (!ReadBack) {
+        MshcBusStateKick(MshcExtension);
+        return;
+    }
+
+    //
+    // The registers as they are now.
+    //
+    MshcExtension->Bus.Clkdiv = MshcReadRegister(MshcExtension, MSHC_CLKDIV);
+    MshcExtension->Bus.Clkena = MshcReadRegister(MshcExtension, MSHC_CLKENA);
+    MshcExtension->Bus.Ctype = MshcReadRegister(MshcExtension, MSHC_CTYPE);
+    MshcExtension->Bus.UhsReg = MshcReadRegister(MshcExtension, MSHC_UHS_REG);
+
+    //
+    // The clock into the controller: from the CRU divider on Rockchip (the
+    // driver's own RkCardClockHz is the same sum, done when it wrote the
+    // register), otherwise the base clock the driver was told about.
+    //
+    if ((MshcExtension->PlatformOperations != NULL) &&
+        (MshcExtension->PlatformOperations->SetClock == MshcRockchipSetClock) &&
+        MshcRockchipReadCardClock(MshcExtension, &CruClkSel, &SourceHz)) {
+        MshcExtension->Bus.CruValid = 1;
+    } else {
+        MshcExtension->Bus.CruValid = 0;
+        SourceHz = 0;
+        if ((MshcExtension->RkMshc != NULL) && MshcExtension->RkMshc->Sip &&
+            (MshcExtension->RkCardClockHz != 0)) {
+            SourceHz = MshcExtension->RkCardClockHz;
+        } else if (MshcExtension->Capabilities.BaseClockFrequencyKhz <= (MAXULONG / 1000)) {
+            SourceHz = MshcExtension->Capabilities.BaseClockFrequencyKhz * 1000;
+        }
+    }
+    MshcExtension->Bus.CruClkSel = CruClkSel;
+    MshcExtension->Bus.SourceHz = SourceHz;
+
+    //
+    // Through the controller's divider 0 (CLKSRC is always 0 here): bypass
+    // when 0, otherwise divide by twice its value.  No clock if the card
+    // clock enable bit is off.
+    //
+    Divider = MshcExtension->Bus.Clkdiv & 0xFF;
+    if ((MshcExtension->Bus.Clkena & MSHC_CLKENA_CCLK_ENABLE(MshcExtension->SlotId)) == 0) {
+        MshcExtension->Bus.CardClockHz = 0;
+    } else if (Divider == 0) {
+        MshcExtension->Bus.CardClockHz = SourceHz;
+    } else {
+        MshcExtension->Bus.CardClockHz = SourceHz / (2 * Divider);
+    }
+
+    MshcBusStateKick(MshcExtension);
 }
 
 _Use_decl_annotations_
@@ -780,6 +1272,14 @@ MshcSlotIssueBusOperation(
         break;
     }
 
+    //
+    // Diagnostic only, after the operation: the BusState record, and a
+    // second kick for the RegistryDiag breadcrumbs so they show the result
+    // of this operation (the kick above ran before it).
+    //
+    MshcBusStateRecord(MshcExtension, BusOperation, Status);
+    MshcSdioDiagKick(MshcExtension);
+
     MSHC_LOG_EXIT(MshcExtension->LogHandle, MshcExtension, "%!STATUS!", Status);
     return Status;
 }
@@ -802,6 +1302,17 @@ MshcSlotGetCardDetectState(
     MSHC_LOG_ENTER(MshcExtension->LogHandle, MshcExtension, "()");
 
     Present = MshcIsCardInserted(MshcExtension);
+
+    InterlockedIncrement(&MshcExtension->ErrLog.CdQueries);
+    if (!Present) {
+        InterlockedIncrement(&MshcExtension->ErrLog.CdAbsent);
+        MshcErrLogAdd(MshcExtension, 5, 0, 0, MshcReadRegister(MshcExtension, MSHC_CDETECT));
+        MshcBusStateKick(MshcExtension);
+    }
+    if (!MshcExtension->ErrLog.CdKnown) {
+        MshcExtension->ErrLog.CdKnown = TRUE;
+        MshcExtension->ErrLog.CdLastPresent = Present;
+    }
 
     if (MshcExtension->IsSdio) {
         InterlockedIncrement(&MshcExtension->Diag.CardDetectCalls);
@@ -995,6 +1506,20 @@ MshcSlotInterrupt(
     *Tuning = FALSE;
 
     //
+    // A card interrupt that comes while it is masked must stay latched, so
+    // that it fires once sdport re-enables it. Acknowledging it here with
+    // the events of an ordinary request would lose it: the controller does
+    // not latch it again until DAT1 falls once more, and the frame that
+    // raised it waits in the Wi-Fi chip until the next transmit (seen on the
+    // Indiedroid Nova, 2026-12-22). Linux dw_mmc reads MINTSTS and clears
+    // this bit only when it reports it.
+    //
+    if ((Rintsts & MSHC_INT_SDIO_RK) &&
+        ((MshcReadRegister(MshcExtension, MSHC_INTMASK) & MSHC_INT_SDIO_RK) == 0)) {
+        Rintsts &= ~MSHC_INT_SDIO_RK;
+    }
+
+    //
     // If there aren't any events to handle or interrupt signals
     // are disabled, then we don't need to process anything.
     //
@@ -1041,24 +1566,56 @@ MshcSlotInterrupt(
     }
 
     if (Rintsts & MSHC_INT_CD) {
+        BOOLEAN Present = MshcIsCardInserted(MshcExtension);
+
         *CardChange = !MshcExtension->PlatformInfo->Capabilities.BrokenCd &&
                       !MshcExtension->PlatformInfo->Capabilities.NonRemovable;
         Rintsts &= ~MSHC_INT_CD;
+
+        //
+        // A detect edge that leaves the card where it was (present before,
+        // present now) is a glitch on the line, not a card change: sdport
+        // answers a change by setting the card up from scratch, and D: froze
+        // in such a re-initialisation loop with no request failing.  Linux
+        // waits 800 ms (card-detect-delay) and only checks the card is alive.
+        //
+        InterlockedIncrement(&MshcExtension->ErrLog.CdIrqs);
+        if (*CardChange && MshcExtension->ErrLog.CdKnown &&
+            (Present == MshcExtension->ErrLog.CdLastPresent)) {
+            *CardChange = FALSE;
+            InterlockedIncrement(&MshcExtension->ErrLog.CdGlitches);
+        }
+        MshcExtension->ErrLog.CdKnown = TRUE;
+        MshcExtension->ErrLog.CdLastPresent = Present;
+        // In the ISR (DIRQL): no kick here; the next reset or error writes it.
+        MshcErrLogAdd(MshcExtension, 4, Present ? 1 : 0, *CardChange ? 1 : 0, Rintsts);
+
+        //
+        // RG Vita Pro TF2 (vqmmc switched by a GPIO): the card is gone, so
+        // the next one put in is powered up fresh, in 3.3 V signalling.
+        // Forget that the old one was switched to 1.8 V, or vqmmc stays at
+        // 1.8 V for every later card until the next boot (rockchip_ops.cpp,
+        // RkCardAt18). Only on removal: a card still in the slot keeps its
+        // 1.8 V. The PLDO slot (TF1, the boot card) is not touched.
+        //
+        if (*CardChange &&
+            (MshcExtension->PlatformInfo->Capabilities.VqmmcGpioReg != 0) &&
+            !MshcIsCardInserted(MshcExtension)) {
+            MshcExtension->RkCardAt18 = FALSE;
+        }
     }
 
     //
-    // SDIO card interrupt (DAT1).  RINTSTS shows it whether or not it is
-    // masked, so only an enabled one counts.  It stays asserted until the
-    // function driver clears its source, so mask it here and let sdport turn
-    // it back on with ToggleEvents(SDPORT_EVENT_CARD_INTERRUPT) once the
-    // function driver has acknowledged it, as the Microsoft sdhc sample does.
+    // SDIO card interrupt (DAT1), enabled (a masked one was taken out
+    // above).  It stays asserted until the function driver clears its
+    // source, so mask it here and let sdport turn it back on with
+    // ToggleEvents(SDPORT_EVENT_CARD_INTERRUPT) once the function driver has
+    // acknowledged it, as the Microsoft sdhc sample does.
     //
     if (MshcExtension->IsSdio && (Rintsts & MSHC_INT_SDIO_RK)) {
-        if (MshcReadRegister(MshcExtension, MSHC_INTMASK) & MSHC_INT_SDIO_RK) {
-            MshcDisableInterrupts(MshcExtension, MSHC_INT_SDIO_RK, 0);
-            *SdioInterrupt = TRUE;
-            InterlockedIncrement(&MshcExtension->Diag.SdioInterrupts);
-        }
+        MshcDisableInterrupts(MshcExtension, MSHC_INT_SDIO_RK, 0);
+        *SdioInterrupt = TRUE;
+        InterlockedIncrement(&MshcExtension->Diag.SdioInterrupts);
     }
     Rintsts &= ~MSHC_INT_SDIO_RK;
 
@@ -1109,6 +1666,206 @@ MshcSlotInterrupt(
 
     MSHC_LOG_EXIT(MshcExtension->LogHandle, MshcExtension, "%!bool!", Handled);
     return Handled;
+}
+
+//
+// Request watchdog (9.99.0.7; see Watchdog in dwcmshc.h).  A 250 ms timer,
+// set unless Parameters\RequestWatchdog is 0, looks for an
+// sdport request still owed after RequestWatchdogMs.  Requests in their busy
+// wait (MshcCompleteRequestBusyWorker has its own timeout) and erases, which
+// may take long by design, are left alone.
+//
+#define MSHC_SDCMD_ERASE    38
+// A write may stay open longer: a card can hold DAT0 low for seconds between
+// blocks (mainline allows 3 s a block). Below sdport's own 10 s for data.
+#define MSHC_WATCHDOG_WRITE_MS  9000
+
+static KDEFERRED_ROUTINE MshcWatchdogDpc;
+
+static
+VOID
+MshcWatchdogInit(
+    _In_ PMSHC_EXTENSION MshcExtension
+    )
+{
+    LARGE_INTEGER Due;
+
+    MshcExtension->Watchdog.Mode = MshcReadParameter(L"RequestWatchdog", 2);
+    if (MshcExtension->Watchdog.Mode > 2) {
+        MshcExtension->Watchdog.Mode = 2;
+    }
+    MshcExtension->Watchdog.LimitMs = MshcReadParameter(L"RequestWatchdogMs", 2000);
+    if (MshcExtension->Watchdog.LimitMs < 500) {
+        MshcExtension->Watchdog.LimitMs = 500;
+    }
+    MshcExtension->Watchdog.ReportedSeq = -1;
+
+    if (MshcExtension->Watchdog.Mode == 0) {
+        return;
+    }
+
+    KeInitializeTimer(&MshcExtension->Watchdog.Timer);
+    KeInitializeDpc(&MshcExtension->Watchdog.Dpc, MshcWatchdogDpc, MshcExtension);
+    Due.QuadPart = -2500000LL;
+    (VOID)KeSetCoalescableTimer(
+        &MshcExtension->Watchdog.Timer,
+        Due,
+        250,
+        100,
+        &MshcExtension->Watchdog.Dpc);
+    MshcExtension->Watchdog.TimerSet = TRUE;
+}
+
+static
+VOID
+MshcWatchdogStop(
+    _In_ PMSHC_EXTENSION MshcExtension
+    )
+{
+    if (MshcExtension->Watchdog.TimerSet) {
+        (VOID)KeCancelTimer(&MshcExtension->Watchdog.Timer);
+        MshcExtension->Watchdog.TimerSet = FALSE;
+    }
+}
+
+static
+VOID
+MshcWatchdogDpc(
+    _In_ PKDPC Dpc,
+    _In_opt_ PVOID DeferredContext,
+    _In_opt_ PVOID SystemArgument1,
+    _In_opt_ PVOID SystemArgument2
+    )
+{
+    PMSHC_EXTENSION MshcExtension = (PMSHC_EXTENSION)DeferredContext;
+    PSDPORT_REQUEST Request;
+    LONG Seq;
+    LONG64 Issued;
+    ULONG64 OpenMs;
+    ULONG LimitMs;
+    LARGE_INTEGER Now;
+    BOOLEAN DataAllIn;
+
+    UNREFERENCED_PARAMETER(Dpc);
+    UNREFERENCED_PARAMETER(SystemArgument1);
+    UNREFERENCED_PARAMETER(SystemArgument2);
+
+    if ((MshcExtension == NULL) || MshcExtension->Shutdown || !MshcExtension->Initialized) {
+        return;
+    }
+
+    //
+    // The request, its issue time and its number must belong together: read
+    // the number before and after, and give up on a change (a new request
+    // went out meanwhile, so the bus is moving).
+    //
+    Seq = InterlockedCompareExchange(&MshcExtension->Watchdog.Seq, 0, 0);
+    Request = (PSDPORT_REQUEST)InterlockedCompareExchangePointer(
+        (PVOID volatile *)&MshcExtension->SdportRequest, NULL, NULL);
+    Issued = InterlockedCompareExchange64(&MshcExtension->Watchdog.IssueTime, 0, 0);
+    if ((Request == NULL) ||
+        (Request != MshcExtension->Watchdog.Request) ||
+        (Seq != InterlockedCompareExchange(&MshcExtension->Watchdog.Seq, 0, 0)) ||
+        (Seq == MshcExtension->Watchdog.ReportedSeq)) {
+        return;
+    }
+
+    OpenMs = (KeQueryInterruptTime() - (ULONG64)Issued) / 10000ULL;
+    LimitMs = MshcExtension->Watchdog.LimitMs;
+    if (!MshcExtension->IsSdio &&
+        (Request->Command.TransferDirection == SdTransferDirectionWrite) &&
+        (LimitMs < MSHC_WATCHDOG_WRITE_MS)) {
+        LimitMs = MSHC_WATCHDOG_WRITE_MS;
+    }
+    if (OpenMs < LimitMs) {
+        return;
+    }
+
+    if ((MshcExtension->BusyRequest == Request) ||
+        (MshcExtension->BusyWaitRequest == Request) ||
+        (Request->Command.Index == MSHC_SDCMD_ERASE)) {
+        return;
+    }
+
+    //
+    // Stuck.  What it was, and what the controller says.
+    //
+    MshcExtension->Watchdog.ReportedSeq = Seq;
+    InterlockedIncrement(&MshcExtension->Watchdog.Fires);
+    KeQuerySystemTime(&Now);
+    MshcExtension->Watchdog.LastTime = Now.QuadPart;
+    MshcExtension->Watchdog.LastCmd = Request->Command.Index;
+    MshcExtension->Watchdog.LastArg = Request->Command.Argument;
+    MshcExtension->Watchdog.LastBlocks = Request->Command.BlockCount;
+    MshcExtension->Watchdog.LastType = (ULONG)Request->Type;
+    MshcExtension->Watchdog.LastMs = (OpenMs > MAXULONG) ? MAXULONG : (ULONG)OpenMs;
+    MshcExtension->Watchdog.LastEvents = MshcExtension->CurrentEvents;
+    MshcExtension->Watchdog.LastErrors = MshcExtension->CurrentErrors;
+    MshcExtension->Watchdog.LastRequired = Request->RequiredEvents;
+    MshcExtension->Watchdog.LastRintsts = MshcReadRegister(MshcExtension, MSHC_RINTSTS);
+    MshcExtension->Watchdog.LastStatus = MshcReadRegister(MshcExtension, MSHC_STATUS);
+    MshcExtension->Watchdog.LastIdsts = MshcReadRegister(MshcExtension, MSHC_IDSTS);
+    MshcExtension->Watchdog.LastCtrl = MshcReadRegister(MshcExtension, MSHC_CTRL);
+    MshcExtension->Watchdog.LastTcbcnt = MshcReadRegister(MshcExtension, MSHC_TCBCNT);
+    MshcExtension->Watchdog.LastTbbcnt = MshcReadRegister(MshcExtension, MSHC_TBBCNT);
+    MshcExtension->Watchdog.LastRecovered = 0;
+
+    //
+    // A PIO read that waits only for its DTO, with every byte read out of
+    // the FIFO, no error and the data path idle, is done but for the
+    // interrupt.
+    //
+    DataAllIn =
+        (Request->RequiredEvents == SDPORT_EVENT_CARD_RW_END) &&
+        (MshcExtension->CurrentErrors == 0) &&
+        (Request->Command.TransferMethod != SdTransferMethodSgDma) &&
+        (Request->Command.TransferDirection == SdTransferDirectionRead) &&
+        (((MshcExtension->Watchdog.LastTbbcnt + 3) / 4) ==      // the FIFO moves words
+            (((ULONG)Request->Command.BlockCount * Request->Command.BlockSize + 3) / 4)) &&
+        ((MshcExtension->Watchdog.LastStatus &
+            (MSHC_STATUS_FIFO_COUNT_MASK | MSHC_STATUS_DATA_BUSY | MSHC_STATUS_DATA_STATE_MC_BUSY)) == 0);
+
+    //
+    // Mode 2: take the request the way MshcCompleteRequest does, so it is
+    // completed to sdport once whoever comes second; stop the DMA and the
+    // FIFO so nothing more lands in its buffers; fail it.  OutstandingRequest
+    // stays, as after any failed request, for sdport's ResetHost.
+    //
+    if ((MshcExtension->Watchdog.Mode >= 2) &&
+        (InterlockedCompareExchangePointer(
+            (PVOID volatile *)&MshcExtension->SdportRequest, NULL, Request) == Request)) {
+        ULONG Ctrl;
+
+        InterlockedExchangePointer((PVOID volatile *)&MshcExtension->IdmacLastDes0, NULL);
+        (VOID)MshcResetWait(MshcExtension, MSHC_CTRL_FIFO_RESET | MSHC_CTRL_DMA_RESET);
+        MshcWriteRegister(MshcExtension, MSHC_BMOD, MSHC_BMOD_SWR);
+        Ctrl = MshcReadRegister(MshcExtension, MSHC_CTRL);
+        MshcWriteRegister(MshcExtension, MSHC_CTRL, Ctrl & ~MSHC_CTRL_USE_INTERNAL_DMAC);
+
+        InterlockedAnd((PLONG)&MshcExtension->CurrentEvents, 0);
+        InterlockedAnd((PLONG)&MshcExtension->CurrentErrors, 0);
+        Request->RequiredEvents = 0;
+        InterlockedIncrement(&MshcExtension->Watchdog.Recoveries);
+
+        if (DataAllIn) {
+            //
+            // Only the DTO is missing (Linux's dto_timer case on Rockchip):
+            // the data is in the caller's buffer, so the request succeeded.
+            // Failing it made sdport give up on the card.
+            //
+            Request->Status = STATUS_SUCCESS;
+            InterlockedIncrement(&MshcExtension->Watchdog.DtoRescues);
+            MshcExtension->Watchdog.LastRecovered = 2;
+        } else {
+            Request->Status = STATUS_IO_TIMEOUT;
+            InterlockedIncrement(&MshcExtension->Xfer.DataErrors);
+            MshcExtension->Watchdog.LastRecovered = 1;
+        }
+
+        SdPortCompleteRequest(Request, Request->Status);
+    }
+
+    MshcBusStateKick(MshcExtension);
 }
 
 _Use_decl_annotations_
@@ -1177,6 +1934,22 @@ MshcSlotIssueRequest(
     // it is the one SdPortCompleteRequest may be given back.
     //
     if (Request != MshcExtension->LocalRequest) {
+        //
+        // For the watchdog: which request, when, and its number, written
+        // before the request becomes the one sdport is owed.
+        //
+        if (Request->Command.Index == 0) {
+            InterlockedIncrement(&MshcExtension->ErrLog.CardResets);
+            MshcErrLogAdd(MshcExtension, 3, 0, Request->Command.Argument, 0);
+        }
+
+        if (MshcExtension->Watchdog.Mode != 0) {
+            InterlockedExchange64(&MshcExtension->Watchdog.IssueTime, (LONG64)KeQueryInterruptTime());
+            InterlockedExchangePointer(
+                (PVOID volatile *)&MshcExtension->Watchdog.Request, Request);
+            InterlockedIncrement(&MshcExtension->Watchdog.Seq);
+        }
+
         InterlockedExchangePointer(
             (PVOID volatile *)&MshcExtension->SdportRequest, Request);
     }
@@ -1205,6 +1978,15 @@ MshcSlotIssueRequest(
     default:
         Status = STATUS_NOT_SUPPORTED;
         break;
+    }
+
+    //
+    // A request that could not be issued goes back to sdport with this
+    // status. The watchdog must not complete it a second time.
+    //
+    if (!NT_SUCCESS(Status)) {
+        InterlockedCompareExchangePointer(
+            (PVOID volatile *)&MshcExtension->SdportRequest, NULL, Request);
     }
 
     MSHC_LOG_EXIT(MshcExtension->LogHandle, MshcExtension, "%!STATUS!", Status);
@@ -1394,10 +2176,10 @@ MshcSlotClearEvents(
 
     MshcConvertStandardEventsToIntStatus(EventMask, 0xFFFF, &Intsts, &Idsts);
 
-    if (MshcExtension->IsSdio && (EventMask & SDPORT_EVENT_CARD_INTERRUPT)) {
-        Intsts |= MSHC_INT_SDIO_RK;
-    }
-
+    //
+    // The card interrupt is cleared only by the interrupt routine, when it
+    // reports it; a stale one costs one look at the card, a lost one a packet.
+    //
     MshcAcknowledgeInterrupts(MshcExtension, Intsts, Idsts);
 
     MSHC_LOG_EXIT(MshcExtension->LogHandle, MshcExtension, "()");
@@ -1418,6 +2200,20 @@ MshcRequestDpc(
 
     if (MshcExtension->Shutdown || !MshcExtension->Initialized) {
         return;
+    }
+
+    //
+    // Record the events first, even when the request asks for none yet:
+    // DTO can come in on another CPU while MshcStartPioTransfer is still
+    // reading the FIFO, before it adds CARD_RW_END to RequiredEvents.
+    // Returning without recording it (9.99.0.10 and before) lost the DTO
+    // and left the request waiting forever: D: hung in CMD6 while being
+    // set up again after its idle power-down.  MshcSendCommand clears these
+    // for every new command, so nothing carries over.
+    //
+    if ((Events != 0) || (Errors != 0)) {
+        InterlockedOr((PLONG)&MshcExtension->CurrentEvents, Events);
+        InterlockedOr((PLONG)&MshcExtension->CurrentErrors, Errors);
     }
 
     //
@@ -1444,10 +2240,8 @@ MshcRequestDpc(
     // For instance with short data read requests, the transfer is probably
     // completed by the time the command is done.
     // In that case if we wait for those events after they've already arrived,
-    // we will fail with timeout.
+    // we will fail with timeout.  (Recorded above.)
     //
-    InterlockedOr((PLONG)&MshcExtension->CurrentEvents, Events);
-    InterlockedOr((PLONG)&MshcExtension->CurrentErrors, Errors);
 
     //
     // Check for out of sequence call?
@@ -1464,7 +2258,7 @@ MshcRequestDpc(
     //
     // Clear the request's required events if they have completed.
     //
-    Request->RequiredEvents &= ~Events;
+    InterlockedAnd((PLONG)&Request->RequiredEvents, ~(LONG)Events);
 
     //
     // If there are errors, we need to fail whatever outstanding request
@@ -1472,11 +2266,17 @@ MshcRequestDpc(
     //
     Errors = InterlockedCompareExchange((PLONG)&MshcExtension->CurrentErrors, 0, 0);
     if (Errors) {
+        ULONG Seen = InterlockedCompareExchange((PLONG)&MshcExtension->CurrentEvents, 0, 0);
+
         //
-        // Wait for CMD/DTO interrupt after timeout before completing the request.
+        // Wait for CMD/DTO interrupt after timeout before completing the
+        // request. It may have come with an earlier call: a read with a CRC
+        // error whose automatic CMD12 got no answer has its CMD long before
+        // the timeout. Looking for it in this call's events only left the
+        // request to the watchdog, 2 s later (Indiedroid Nova, 2026-12-30).
         //
-        if (((Errors & SDPORT_ERROR_CMD_TIMEOUT) && !(Events & SDPORT_EVENT_CARD_RESPONSE)) ||
-            ((Errors & SDPORT_ERROR_DATA_TIMEOUT) && !(Events & SDPORT_EVENT_CARD_RW_END))) {
+        if (((Errors & SDPORT_ERROR_CMD_TIMEOUT) && !(Seen & SDPORT_EVENT_CARD_RESPONSE)) ||
+            ((Errors & SDPORT_ERROR_DATA_TIMEOUT) && !(Seen & SDPORT_EVENT_CARD_RW_END))) {
             goto Exit;
         }
 
@@ -1583,6 +2383,8 @@ MshcCleanup(
 
         InterlockedExchange(&MshcExtension->Shutdown, 1);
 
+        MshcWatchdogStop(MshcExtension);
+
         if (MshcExtension->BaseAddress != NULL) {
             MshcWriteRegister(MshcExtension, MSHC_INTMASK, 0);
             MshcWriteRegister(MshcExtension, MSHC_IDINTEN, 0);
@@ -1592,6 +2394,11 @@ MshcCleanup(
     }
 
     if (!gCrashdumpMode) {
+        //
+        // A watchdog DPC already queued runs to its end before anything
+        // below is freed.
+        //
+        KeFlushQueuedDpcs();
         ExAcquireFastMutex(&gPlatformInfoListLock);
     }
 
@@ -1646,11 +2453,19 @@ MshcCleanup(
 
         MshcSdioDiagCleanup(MshcExtension);
 
+        MshcBusStateCleanup(MshcExtension);
+
         MshcRockchipCleanup(MshcExtension);
 
         if (!gCrashdumpMode) {
             MshcLogCleanup(MshcExtension);
         }
+
+        //
+        // sdport unmaps the registers next, and calls this again when a
+        // device that failed to start is removed.
+        //
+        MshcExtension->BaseAddress = NULL;
     }
 
     //
@@ -1681,6 +2496,15 @@ MshcResetHost(
     if (Request != NULL) {
         MSHC_LOG_WARN(MshcExtension->LogHandle, MshcExtension, "Aborted outstanding request.");
     }
+
+    InterlockedIncrement(&MshcExtension->ErrLog.HostResets);
+    MshcErrLogAdd(
+        MshcExtension,
+        2,
+        (Request != NULL) ? Request->Command.Index : 0xFFFFFFFF,
+        (Request != NULL) ? Request->Command.Argument : 0,
+        (ULONG)ResetType);
+    MshcBusStateKick(MshcExtension);
 
     //
     // sdport resets the host after a failed or timed-out request, and it may
@@ -1730,7 +2554,11 @@ MshcResetHost(
         // This is sometimes needed even for single-block transfers
         // (e.g. during tuning).
         //
-        MshcSendStopCommand(MshcExtension);
+        if (MshcExtension->IsSdio) {
+            MshcSendIoAbortCommand(MshcExtension);
+        } else {
+            MshcSendStopCommand(MshcExtension);
+        }
         break;
 
     default:
@@ -1791,8 +2619,24 @@ MshcResetHost(
         MshcWriteRegister(MshcExtension, MSHC_TMOUT, 0xffffffff);
     }
 
-    // Acknowledge any pending interrupts.
-    MshcAcknowledgeInterrupts(MshcExtension, MSHC_INT_ALL, MSHC_IDINT_ALL);
+    // Acknowledge any pending interrupts. A command or data reset after an
+    // error does not touch the card, so its interrupt stays latched.
+    MshcAcknowledgeInterrupts(
+        MshcExtension,
+        (ResetType == SdResetTypeAll) ? MSHC_INT_ALL : (MSHC_INT_ALL & ~MSHC_INT_SDIO_RK),
+        MSHC_IDINT_ALL);
+
+    //
+    // That included a card-detect edge the interrupt routine has not seen
+    // (sdport masks it during its error recovery). RG Vita Pro TF2: if the
+    // card is gone, the next one starts at 3.3 V, as in MshcSlotInterrupt.
+    //
+    if (!gCrashdumpMode &&
+        (MshcExtension->PlatformInfo->Capabilities.VqmmcGpioReg != 0) &&
+        !MshcIsCardInserted(MshcExtension)) {
+        MshcExtension->RkCardAt18 = FALSE;
+        MshcExtension->ErrLog.CdKnown = FALSE;
+    }
 
     //
     // Perform retuning if the data CRC error threshold has been reached.
@@ -1849,7 +2693,13 @@ MshcSetVoltage(
     //
     // Some controllers have an external regulator.
     //
-    if (PlatformOperations->SetVoltage != NULL) {
+    if (MshcExtension->PlatformInfo->Capabilities.FixedIoVoltage) {
+        //
+        // Always-on supply (Indiedroid Nova SDIO: vcc_3v3_s3); the firmware
+        // has no regulator for it.
+        //
+        Status = STATUS_NOT_SUPPORTED;
+    } else if (PlatformOperations->SetVoltage != NULL) {
         Status = PlatformOperations->SetVoltage(MshcExtension, Voltage);
     }
 
@@ -1926,6 +2776,15 @@ MshcSetClock(
 
                 FrequencyKhz = CorrectFrequencyKhz;
             }
+        }
+
+        if ((MshcExtension->MaxClockKhz != 0) && (FrequencyKhz > MshcExtension->MaxClockKhz)) {
+            FrequencyKhz = MshcExtension->MaxClockKhz;
+        }
+
+        if ((MshcExtension->RkMshc != NULL) && (MshcExtension->RkMshc->MaxCardKhz != 0) &&
+            (FrequencyKhz > MshcExtension->RkMshc->MaxCardKhz)) {
+            FrequencyKhz = MshcExtension->RkMshc->MaxCardKhz;
         }
 
         if ((PlatformCapabilities->MaxFrequency != 0) &&
@@ -2114,6 +2973,21 @@ MshcSetSignalingVoltage(
         return STATUS_INVALID_PARAMETER;
     }
 
+    //
+    // Fixed I/O rail (Indiedroid Nova SDIO: vcc_1v8_s3, no switch). 1.8 V
+    // signalling is never advertised, and "3.3 V" only names the non-UHS
+    // protocol state, so there is nothing to program and no regulator to ask
+    // the firmware for (the call would fail for this controller).
+    //
+    if (MshcExtension->PlatformInfo->Capabilities.FixedIoVoltage) {
+        if (Switch18v) {
+            return STATUS_NOT_SUPPORTED;
+        }
+
+        MshcExtension->SignalingVoltage = Voltage;
+        return STATUS_SUCCESS;
+    }
+
     Status = STATUS_SUCCESS;
     PlatformOperations = MshcExtension->PlatformOperations;
 
@@ -2184,9 +3058,10 @@ MshcSetSignalingVoltage(
             }
 
             //
-            // Acknowledge interrupts.
+            // Acknowledge interrupts (never a card interrupt, see the
+            // interrupt routine).
             //
-            MshcWriteRegister(MshcExtension, MSHC_RINTSTS, Rintsts);
+            MshcWriteRegister(MshcExtension, MSHC_RINTSTS, Rintsts & ~MSHC_INT_SDIO_RK);
         }
 
         //
@@ -2197,6 +3072,14 @@ MshcSetSignalingVoltage(
 
     if (NT_SUCCESS(Status)) {
         MshcExtension->SignalingVoltage = Voltage;
+
+        //
+        // The card answered the voltage switch: it now stays at 1.8 V
+        // until it loses power (rockchip_ops.cpp, RkCardAt18).
+        //
+        if (Voltage == SdSignalingVoltage18) {
+            MshcExtension->RkCardAt18 = TRUE;
+        }
     }
 
     return Status;
@@ -2213,15 +3096,35 @@ MshcExecuteTuning(
 
     Status = STATUS_NOT_IMPLEMENTED;
     PlatformOperations = MshcExtension->PlatformOperations;
+    const BOOLEAN WasTuned = MshcExtension->TuningPerformed;
 
     MshcExtension->TuningPerformed = FALSE;
     MshcExtension->DataCrcErrorsSinceLastTuning = 0;
+    MshcExtension->Bus.TuningResult = MSHC_TUNING_RESULT_NONE;     // diagnostic only
 
     if (PlatformOperations->ExecuteTuning != NULL) {
         Status = PlatformOperations->ExecuteTuning(MshcExtension);
     }
 
     MshcExtension->TuningPerformed = NT_SUCCESS(Status);
+
+    //
+    // Diagnostic only (BusState record).
+    //
+    InterlockedIncrement(&MshcExtension->Bus.TuningRuns);
+    MshcExtension->Bus.TuningStatus = (ULONG)Status;
+    if (!NT_SUCCESS(Status)) {
+        InterlockedIncrement(&MshcExtension->Bus.TuningFailures);
+        if (MshcExtension->Bus.TuningResult != MSHC_TUNING_RESULT_ALL_BAD) {
+            MshcExtension->Bus.TuningResult = MSHC_TUNING_RESULT_FAILED;
+        }
+
+        //
+        // A retune that failed went back to the phase that worked before
+        // (rockchip_ops.cpp): let later CRC errors retune again.
+        //
+        MshcExtension->TuningPerformed = WasTuned;
+    }
 
     return Status;
 }
@@ -2257,6 +3160,17 @@ MshcEnableInterrupts(
     )
 {
     ULONG Intmask;
+    KIRQL OldIrql = PASSIVE_LEVEL;
+
+    //
+    // One at a time (InterruptMaskLock), above the device's own interrupt
+    // level: the interrupt routine comes here too. Not in crashdump mode,
+    // where nothing else runs.
+    //
+    if (!gCrashdumpMode) {
+        KeRaiseIrql(HIGH_LEVEL, &OldIrql);
+        KeAcquireSpinLockAtDpcLevel(&MshcExtension->InterruptMaskLock);
+    }
 
     Intmask = MshcReadRegister(MshcExtension, MSHC_INTMASK);
     Intmask |= Intsts;
@@ -2266,6 +3180,11 @@ MshcEnableInterrupts(
         Intmask = MshcReadRegister(MshcExtension, MSHC_IDINTEN);
         Intmask |= Idsts;
         MshcWriteRegister(MshcExtension, MSHC_IDINTEN, Intmask);
+    }
+
+    if (!gCrashdumpMode) {
+        KeReleaseSpinLockFromDpcLevel(&MshcExtension->InterruptMaskLock);
+        KeLowerIrql(OldIrql);
     }
 }
 
@@ -2278,6 +3197,17 @@ MshcDisableInterrupts(
     )
 {
     ULONG Intmask;
+    KIRQL OldIrql = PASSIVE_LEVEL;
+
+    //
+    // One at a time (InterruptMaskLock), above the device's own interrupt
+    // level: the interrupt routine comes here too. Not in crashdump mode,
+    // where nothing else runs.
+    //
+    if (!gCrashdumpMode) {
+        KeRaiseIrql(HIGH_LEVEL, &OldIrql);
+        KeAcquireSpinLockAtDpcLevel(&MshcExtension->InterruptMaskLock);
+    }
 
     Intmask = MshcReadRegister(MshcExtension, MSHC_INTMASK);
     Intmask &= ~Intsts;
@@ -2287,6 +3217,11 @@ MshcDisableInterrupts(
         Intmask = MshcReadRegister(MshcExtension, MSHC_IDINTEN);
         Intmask &= ~Idsts;
         MshcWriteRegister(MshcExtension, MSHC_IDINTEN, Intmask);
+    }
+
+    if (!gCrashdumpMode) {
+        KeReleaseSpinLockFromDpcLevel(&MshcExtension->InterruptMaskLock);
+        KeLowerIrql(OldIrql);
     }
 }
 
@@ -2523,6 +3458,10 @@ MshcSendCommand(
     if ((Command->TransferType != SdTransferTypeNone) &&
         (Command->TransferType != SdTransferTypeUndefined)) {
 
+        if (Command->Index == SDCMD_IO_RW_EXTENDED) {
+            MshcExtension->LastCmd53Argument = Command->Argument;
+        }
+
         Status = MshcBuildTransfer(MshcExtension, Request);
         if (!NT_SUCCESS(Status)) {
             return Status;
@@ -2586,16 +3525,12 @@ MshcSendCommand(
     }
 
     //
-    // CMD52 is an abort only when it writes the CCCR ABORT register (0x06)
-    // of function 0, which is the only case mainline dw_mmc flags
-    // (dw_mci_prepare_command).  On the SD slot keep the old behaviour, which
-    // flagged every CMD52; no SD memory card sends one.
+    // CMD52 is an abort only when it writes the CCCR ABORT register.  On the
+    // SD slot keep the old behaviour, which flagged every CMD52; no SD memory
+    // card sends one.
     //
     if (Command->Index == SDCMD_IO_RW_DIRECT) {
-        if (!MshcExtension->IsSdio ||
-            ((Command->Argument & 0x80000000UL) != 0 &&
-             ((Command->Argument >> 28) & 0x7) == 0 &&
-             ((Command->Argument >> 9) & 0x1FFFF) == 0x06)) {
+        if (!MshcExtension->IsSdio || MshcSdioCmd52IsAbort(Command->Argument)) {
             Cmd |= MSHC_CMD_STOP_ABORT_CMD;
         }
     }
@@ -2686,8 +3621,12 @@ MshcSetTransferMode(
         (Request->Command.TransferDirection == SdTransferDirectionRead) ||
         (Request->Command.TransferDirection == SdTransferDirectionWrite));
 
-    // Transfer length must be FIFO word aligned for now.
-    NT_ASSERT(Request->Command.Length % sizeof(ULONG) == 0);
+    //
+    // SDIO CMD53 byte mode may move any length; PIO handles the tail
+    // (MshcStartPioTransfer). The IDMAC needs whole words.
+    //
+    NT_ASSERT((Request->Command.TransferMethod == SdTransferMethodPio) ||
+              (Request->Command.Length % sizeof(ULONG) == 0));
 
     BlockCount = Request->Command.BlockCount;
     BlockSize = Request->Command.BlockSize;
@@ -2776,8 +3715,8 @@ MshcBuildPioTransfer(
     // If the transfer length is less than the optimal FIFO threshold, then
     // use that as the threshold so we still get a Data Request interrupt.
     //
-    MshcExtension->FifoThreshold = MIN(
-        Request->Command.Length / sizeof(ULONG),
+    MshcExtension->FifoThreshold = MshcPioThresholdWords(
+        Request->Command.Length,
         MSHC_OPTIMAL_FIFO_THRESHOLD(MshcExtension->PlatformInfo->Capabilities.FifoDepth));
 
     MshcExtension->FifoDmaBurstSize = 0; // don't care
@@ -2810,7 +3749,6 @@ MshcBuildDmaTransfer(
     NTSTATUS Status;
     ULONG Ctrl;
     ULONG Bmod;
-    ULONG Intmask;
 
     MshcExtension->IdmacLastDes0 = NULL;
 
@@ -2823,9 +3761,7 @@ MshcBuildDmaTransfer(
     // The FIFO data request interrupts belong to PIO; the IDMAC drains the
     // FIFO itself (mainline dw_mci_submit_data_dma masks them too).
     //
-    Intmask = MshcReadRegister(MshcExtension, MSHC_INTMASK);
-    Intmask &= ~(MSHC_INT_RXDR | MSHC_INT_TXDR);
-    MshcWriteRegister(MshcExtension, MSHC_INTMASK, Intmask);
+    MshcDisableInterrupts(MshcExtension, MSHC_INT_RXDR | MSHC_INT_TXDR, 0);
 
     MshcExtension->FifoThreshold =
         MSHC_OPTIMAL_FIFO_THRESHOLD(MshcExtension->PlatformInfo->Capabilities.FifoDepth);
@@ -2901,6 +3837,9 @@ MshcStartPioTransfer(
 {
     ULONG CurrentEvents;
     ULONG SubTransferLength;
+    unsigned int FullWords;
+    unsigned int TailBytes;
+    ULONG Bounce;
 
     NT_ASSERT((Request->Command.TransferDirection == SdTransferDirectionRead) ||
               (Request->Command.TransferDirection == SdTransferDirectionWrite));
@@ -2910,20 +3849,45 @@ MshcStartPioTransfer(
     //
     // PIO transfers are paced by RX/TX Data Request interrupts, which signal when
     // there are a minimum of FifoThreshold words to read or free space to write
-    // respectively.
+    // respectively. An SDIO byte-mode transfer may end in 1-3 bytes: those go
+    // through one bounce word, so the caller's buffer is never over-read or
+    // over-written.
     //
-    SubTransferLength = MshcExtension->FifoThreshold * sizeof(ULONG);
+    SubTransferLength = MshcPioStep(
+        MshcExtension->CurrentTransferRemainingLength,
+        MshcExtension->FifoThreshold,
+        &FullWords,
+        &TailBytes);
 
     if (Request->Command.TransferDirection == SdTransferDirectionRead) {
-        MshcReadDataPort(
-            MshcExtension,
-            (PULONG)Request->Command.DataBuffer,
-            MshcExtension->FifoThreshold);
+        if (FullWords != 0) {
+            MshcReadDataPort(
+                MshcExtension,
+                (PULONG)Request->Command.DataBuffer,
+                FullWords);
+        }
+        if (TailBytes != 0) {
+            MshcReadDataPort(MshcExtension, &Bounce, 1);
+            RtlCopyMemory(
+                Request->Command.DataBuffer + FullWords * sizeof(ULONG),
+                &Bounce,
+                TailBytes);
+        }
     } else  {
-        MshcWriteDataPort(
-            MshcExtension,
-            (PULONG)Request->Command.DataBuffer,
-            MshcExtension->FifoThreshold);
+        if (FullWords != 0) {
+            MshcWriteDataPort(
+                MshcExtension,
+                (PULONG)Request->Command.DataBuffer,
+                FullWords);
+        }
+        if (TailBytes != 0) {
+            Bounce = 0;
+            RtlCopyMemory(
+                &Bounce,
+                Request->Command.DataBuffer + FullWords * sizeof(ULONG),
+                TailBytes);
+            MshcWriteDataPort(MshcExtension, &Bounce, 1);
+        }
     }
 
     //
@@ -2956,10 +3920,40 @@ MshcStartPioTransfer(
     } else {
         Request->Status = STATUS_SUCCESS;
 
+        if ((CurrentEvents & SDPORT_EVENT_CARD_RW_END) == 0) {
+            InterlockedOr((PLONG)&Request->RequiredEvents, SDPORT_EVENT_CARD_RW_END);
+
+            //
+            // A DTO that came in since CurrentEvents was taken above found no
+            // CARD_RW_END asked for, so MshcRequestDpc only recorded it.
+            // Take it now.  (If the DPC sees the request ask for it first, it
+            // completes the request itself; MshcCompleteRequest completes a
+            // request to sdport only once.)
+            //
+            if (InterlockedAnd((PLONG)&MshcExtension->CurrentEvents,
+                               ~(LONG)SDPORT_EVENT_CARD_RW_END) & SDPORT_EVENT_CARD_RW_END) {
+                InterlockedAnd((PLONG)&Request->RequiredEvents, ~(LONG)SDPORT_EVENT_CARD_RW_END);
+                CurrentEvents |= SDPORT_EVENT_CARD_RW_END;
+                InterlockedIncrement(&MshcExtension->Watchdog.LateDtos);
+            }
+        }
+
         if ((CurrentEvents & SDPORT_EVENT_CARD_RW_END) != 0) {
+            //
+            // An error that came with that DTO was only recorded as well: a
+            // data CRC error must not pass as a good read.
+            //
+            ULONG Errors = InterlockedExchange((PLONG)&MshcExtension->CurrentErrors, 0);
+
+            if (Errors != 0) {
+                if (MshcExtension->TuningPerformed && (Errors & SDPORT_ERROR_DATA_CRC_ERROR)) {
+                    MshcExtension->DataCrcErrorsSinceLastTuning++;
+                }
+                Request->RequiredEvents = 0;
+                Request->Status = MshcConvertStandardErrorToStatus(Errors);
+            }
+
             MshcCompleteRequest(MshcExtension, Request, Request->Status);
-        } else {
-            Request->RequiredEvents |= SDPORT_EVENT_CARD_RW_END;
         }
     }
 
@@ -3028,7 +4022,32 @@ MshcCompleteRequest(
         }
     }
 
+    //
+    // A card ID that reads as all zeros is no card ID (the manufacturer ID
+    // alone is never zero).  The controller reported no response error for
+    // it once at boot (2026-12-13): sdbus then enumerated the card under an
+    // empty identity (SD\VID_00&OID_0000&PID_&REV_0.0), a new device to
+    // Windows, which gave it another drive letter.  Fail the command as a
+    // response CRC error instead, so the card is identified again.
+    //
+    if ((Status == STATUS_SUCCESS) &&
+        (Request->Command.ResponseType == SdResponseTypeR2) &&
+        (Request->Command.Class != SdCommandClassApp) &&
+        ((Request->Command.Index == 2) || (Request->Command.Index == 10)) &&
+        ((MshcReadRegister(MshcExtension, MSHC_RESP0) |
+          MshcReadRegister(MshcExtension, MSHC_RESP1) |
+          MshcReadRegister(MshcExtension, MSHC_RESP2) |
+          MshcReadRegister(MshcExtension, MSHC_RESP3)) == 0)) {
+        Status = STATUS_CRC_ERROR;
+    }
+
     Request->Status = Status;
+
+    if (!NT_SUCCESS(Status) && (Request != MshcExtension->LocalRequest)) {
+        InterlockedIncrement(&MshcExtension->ErrLog.RequestErrors);
+        MshcErrLogAdd(MshcExtension, 1, Request->Command.Index, Request->Command.Argument, (ULONG)Status);
+        MshcBusStateKick(MshcExtension);
+    }
 
     //
     // Busy signal may still be asserted after R1b and R5b commands
@@ -3189,7 +4208,9 @@ MshcCompleteRequestBusyWorker(
     Request = (PSDPORT_REQUEST)InterlockedExchangePointer(
         (PVOID volatile *)&MshcExtension->BusyRequest, NULL);
     if ((Request != NULL) && !MshcExtension->Shutdown) {
+        InterlockedExchangePointer((PVOID volatile *)&MshcExtension->BusyWaitRequest, Request);
         MshcCompleteRequestAfterBusy(MshcExtension, Request);
+        InterlockedExchangePointer((PVOID volatile *)&MshcExtension->BusyWaitRequest, NULL);
     }
 
     //
@@ -3206,9 +4227,53 @@ MshcCompleteRequestAfterBusy(
     PSDPORT_REQUEST Request
     )
 {
+    LARGE_INTEGER Delay;
+    ULONGLONG Limit;
     NTSTATUS Status;
 
+    //
+    // A card may signal busy for 250 ms after a write (SDXC: 500 ms), and
+    // some take seconds, as mainline allows for (mmc_set_data_timeout).
+    // sdport's own timer ends a data request after 10 s and a command after
+    // 1 s (SdhostIssueRequest, 10.0.22621): stay just below that.
+    //
+    Limit = KeQueryInterruptTime();
+    if ((Request->Command.TransferType != SdTransferTypeNone) &&
+        (Request->Command.TransferType != SdTransferTypeUndefined)) {
+        Limit += 9500ULL * 10000ULL;
+    } else {
+        Limit += 900ULL * 10000ULL;
+    }
+
     Status = MshcWaitDataIdle(MshcExtension);
+
+    //
+    // Longer than that only in the work item, asleep. A local request waits
+    // at DISPATCH_LEVEL and gives up here.
+    //
+    while (!NT_SUCCESS(Status) &&
+           (KeGetCurrentIrql() == PASSIVE_LEVEL) &&
+           (Request != MshcExtension->LocalRequest)) {
+
+        //
+        // sdport ended the request meanwhile, and reset the host: it is not
+        // ours any more, and its memory may be another request's by now.
+        //
+        if (MshcExtension->Shutdown ||
+            (InterlockedCompareExchangePointer(
+                (PVOID volatile *)&MshcExtension->SdportRequest, NULL, NULL) != Request)) {
+            return;
+        }
+
+        if (!MshcIsDataBusy(MshcExtension)) {
+            Status = STATUS_SUCCESS;
+        } else if (KeQueryInterruptTime() >= Limit) {
+            break;
+        } else {
+            Delay.QuadPart = -10000LL;
+            (VOID)KeDelayExecutionThread(KernelMode, FALSE, &Delay);
+        }
+    }
 
     //
     // Busy is over (or timed out), so this cannot loop back here: either
@@ -3490,6 +4555,34 @@ MshcSendStopCommand(
     // Send the command.
     // Don't request error recovery since this function
     // is already called as part of the reset sequence.
+    //
+    Request.Type = SdRequestTypeCommandNoTransfer;
+
+    return MshcIssueRequestSynchronously(MshcExtension, &Request, 1000000, FALSE);
+}
+
+_Use_decl_annotations_
+NTSTATUS
+MshcSendIoAbortCommand(
+    _In_ PMSHC_EXTENSION MshcExtension
+    )
+{
+    SDPORT_REQUEST Request;
+
+    RtlZeroMemory(&Request, sizeof(Request));
+
+    //
+    // An SDIO card has no CMD12.  Its transfers end with an I/O abort: a
+    // CMD52 to the CCCR, for the function of the last CMD53.
+    //
+    Request.Command.Index = SDCMD_IO_RW_DIRECT;
+    Request.Command.Class = SdCommandClassStandard;
+    Request.Command.ResponseType = SdResponseTypeR5;
+    Request.Command.TransferType = SdTransferTypeNone;
+    Request.Command.Argument = MshcSdioAbortArgument(MshcExtension->LastCmd53Argument);
+
+    //
+    // Send the command, without error recovery (as MshcSendStopCommand).
     //
     Request.Type = SdRequestTypeCommandNoTransfer;
 
@@ -3834,6 +4927,14 @@ MshcQueryAcpiPlatformCapabilities(
     AcpiDevicePropertiesQueryIntegerValue(Properties, "broken-cd", &Capabilities->BrokenCd);
     AcpiDevicePropertiesQueryIntegerValue(Properties, "non-removable", &Capabilities->NonRemovable);
     AcpiDevicePropertiesQueryIntegerValue(Properties, "cap-sdio-irq", &Capabilities->CapSdioIrq);
+    AcpiDevicePropertiesQueryIntegerValue(Properties, "fixed-io-voltage", &Capabilities->FixedIoVoltage);
+    AcpiDevicePropertiesQueryIntegerValue(Properties, "rockchip,vqmmc-rk806-pldo", &Capabilities->VqmmcRk806Pldo);
+    AcpiDevicePropertiesQueryIntegerValue(Properties, "rockchip,vqmmc-rk806-i2c-base", &Capabilities->VqmmcRk806I2cBase);
+    AcpiDevicePropertiesQueryIntegerValue(Properties, "rockchip,vqmmc-rk806-i2c-addr", &Capabilities->VqmmcRk806I2cAddr);
+    AcpiDevicePropertiesQueryIntegerValue(Properties, "rockchip,vqmmc-gpio-reg", &Capabilities->VqmmcGpioReg);
+    AcpiDevicePropertiesQueryIntegerValue(Properties, "rockchip,vqmmc-gpio-bit", &Capabilities->VqmmcGpioBit);
+    AcpiDevicePropertiesQueryIntegerValue(Properties, "rockchip,vqmmc-gpio-3v3-level", &Capabilities->VqmmcGpio3v3Level);
+    AcpiDevicePropertiesQueryIntegerValue(Properties, "no-sdio", &Capabilities->NoSdio);
 
     Status = STATUS_SUCCESS;
 

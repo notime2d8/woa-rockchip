@@ -87,6 +87,7 @@
   <ItemGroup>
     <ClInclude Include="dwcmshc.h" />
     <ClInclude Include="idmac.h" />
+    <ClInclude Include="mshc_sdio_logic.h" />
     <ClInclude Include="precomp.h" />
     <ClInclude Include="rockchip_ops.h" />
     <ClInclude Include="trace.h" />
