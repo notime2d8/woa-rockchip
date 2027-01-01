@@ -271,8 +271,22 @@ BOOLEAN rk3x_i2c_irq(WDFINTERRUPT Interrupt, ULONG MessageID)
 	PRK3XI2C_CONTEXT pDevice = GetDeviceContext(Device);
 
 	unsigned int ipd;
+	unsigned int ien;
 
 	ipd = read32(pDevice, REG_IPD);
+	ien = read32(pDevice, REG_IEN);
+
+	/*
+	 * Claim only what this controller raised: a pending bit whose enable
+	 * is set. A pending bit without its enable cannot drive the line, so
+	 * the interrupt is someone else's (a shared line) or spurious, and
+	 * KMDF wants FALSE for it (Microsoft Learn: EVT_WDF_INTERRUPT_ISR).
+	 * Nothing is acked here: the transfer state machine still owns those
+	 * bits (handle_read, for one, sees a START it never enabled).
+	 */
+	if ((ipd & ien & REG_INT_ALL) == 0)
+		return FALSE;
+
 	if (pDevice->state == STATE_IDLE) {
 		Rk3xI2CPrint(DEBUG_LEVEL_ERROR, DBG_IOCTL, "irq in STATE_IDLE, ipd = 0x%x\n", ipd);
 		rk3x_i2c_clean_ipd(pDevice);
@@ -388,24 +402,42 @@ NTSTATUS i2c_xfer_single(
 		pDevice->mode = REG_CON_MOD_TX;
 	}
 
+	/*
+	 * Set the transfer up and start it under the interrupt lock, and drop
+	 * any interrupt still pending from before, as i2c-rk3x.c does
+	 * (rk3x_i2c_setup ends with rk3x_i2c_clean_ipd, and xfer_common holds
+	 * i2c->lock across setup and start). The IEN left by the last transfer
+	 * is still set, so a stale pending bit would otherwise run the new
+	 * transfer's state machine on an event that belongs to the old one.
+	 */
+	WdfInterruptAcquireLock(pDevice->Interrupt);
+
 	pDevice->currentDescriptor = descriptor;
 
-	pDevice->isLastMsg = FALSE;
+	/* each descriptor ends with a STOP, also after a NACK or an error */
+	pDevice->isLastMsg = TRUE;
 	pDevice->I2CAddress = (UINT8)pTarget->Settings.Address;
 	pDevice->isBusy = TRUE;
 	pDevice->state = STATE_START;
 	pDevice->processed = 0;
 	pDevice->transactionStatus = STATUS_SUCCESS;
 
+	rk3x_i2c_clean_ipd(pDevice);
 	rk3x_i2c_start(pDevice);
+
+	WdfInterruptReleaseLock(pDevice->Interrupt);
 
 	LARGE_INTEGER Timeout;
 	LARGE_INTEGER Deadline;
 	BOOLEAN done = FALSE;
 
-	/* Same 100 ms the driver always waited (100 ns units, absolute). */
-	KeQuerySystemTime(&Deadline);
-	Deadline.QuadPart += 10LL * 100 * WAIT_TIMEOUT;
+	/*
+	 * The same 100 ms the driver always waited (100 ns units), now counted
+	 * on the interrupt time, which only goes up. The system time is set
+	 * during a start (the RTC, then the network), and a wait until an
+	 * absolute system time grows by whatever the clock is set back.
+	 */
+	Deadline.QuadPart = (LONGLONG)KeQueryInterruptTime() + 10LL * 100 * WAIT_TIMEOUT;
 
 	/*
 	 * Wait until the ISR says this transfer is over (isBusy cleared). The
@@ -414,7 +446,10 @@ NTSTATUS i2c_xfer_single(
 	 * would complete the request while the ISR still uses its buffers.
 	 */
 	for (;;) {
-		Timeout = Deadline;
+		/* What is left, as a relative (negative) time; zero only polls. */
+		Timeout.QuadPart = (LONGLONG)KeQueryInterruptTime() - Deadline.QuadPart;
+		if (Timeout.QuadPart > 0)
+			Timeout.QuadPart = 0;
 		status = KeWaitForSingleObject(&pDevice->waitEvent, Executive, KernelMode, FALSE, &Timeout);
 
 		/* Clear first: a completion after the check below sets it again. */
