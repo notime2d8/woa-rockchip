@@ -10,7 +10,8 @@ Abstract:
     framework shape as the rk3x I2C driver: SpbCx owns the queue and the
     SpiSerialBus resource hub; this driver maps the controller, parses each
     target's CS/speed/mode, and runs full-duplex transfers on the rockchip SPI
-    engine. Polled, since SpbCx dispatches I/O sequentially at PASSIVE_LEVEL.
+    engine. Transfers long enough to matter wait on the RX-threshold
+    interrupt instead of spinning; short ones are polled.
 
 Environment:
 
@@ -63,7 +64,21 @@ typedef struct _PNP_SPI_SERIAL_BUS_DESCRIPTOR {
 #define RK3XSPI_INPUT_CLK_HZ    200000000UL
 #define RK3XSPI_DEFAULT_HZ      1000000UL
 
-#define RK3XSPI_XFER_TIMEOUT_US 1000000UL    // 1 s per transfer
+#define RK3XSPI_XFER_TIMEOUT_US 1000000UL    // 1 s per transfer, on top of twice its time on the wire
+#define RK3XSPI_MAX_SEQUENCE    (16UL * 1024 * 1024)  // its copies are nonpaged memory
+#define RK3XSPI_SLEEP_BELOW_HZ  10000UL      // polled below this, a full FIFO lasts longer than a sleep
+
+//
+// Transfers expected to take less than this are polled: a thread wake-up
+// through the ISR and DPC costs about as much as spinning that long.
+//
+#define RK3XSPI_IRQ_MIN_US      40
+
+//
+// One wait for the RX interrupt. A lost interrupt only costs this much (the
+// FIFO levels are re-read after it), never the transfer.
+//
+#define RK3XSPI_IRQ_WAIT_MS     20
 
 #define RK_DBG_ERROR            DPFLTR_ERROR_LEVEL
 #define RK_DBG_INFO             DPFLTR_INFO_LEVEL
@@ -78,6 +93,10 @@ typedef struct _RK3XSPI_CONTEXT {
     volatile UCHAR  *Regs;
     PHYSICAL_ADDRESS RegsPhysical;
     ULONG            RegsLength;
+    ULONG            Version;     // VERSION register
+    ULONG            FifoLen;     // FIFO entries (32 or 64)
+    WDFINTERRUPT     Interrupt;   // NULL: every transfer polled
+    KEVENT           XferEvent;   // set by the DPC after an RX interrupt
 } RK3XSPI_CONTEXT, *PRK3XSPI_CONTEXT;
 
 WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(RK3XSPI_CONTEXT, GetControllerContext)
@@ -102,6 +121,12 @@ DRIVER_INITIALIZE DriverEntry;
 EVT_WDF_DRIVER_DEVICE_ADD       Rk3xSpiEvtDeviceAdd;
 EVT_WDF_DEVICE_PREPARE_HARDWARE Rk3xSpiEvtPrepareHardware;
 EVT_WDF_DEVICE_RELEASE_HARDWARE Rk3xSpiEvtReleaseHardware;
+
+//
+// hw.c — interrupt.
+//
+EVT_WDF_INTERRUPT_ISR           Rk3xSpiEvtInterruptIsr;
+EVT_WDF_INTERRUPT_DPC           Rk3xSpiEvtInterruptDpc;
 
 //
 // spb.c

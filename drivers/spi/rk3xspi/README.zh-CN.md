@@ -15,7 +15,9 @@ SFC0 是 SPI-NOR 闪存控制器，留给 UEFI；本驱动不处理它。
 
 - **统一的全双工（TR）引擎**，在 [hw.c](hw.c) 里：每次传输都打 N 个帧的时钟，同时发送 TX、接收 RX。读操作发送全零并保留 RX；
   写操作发送 TX 并丢弃 RX；全双工两者都做。已对照 Linux 的 `drivers/spi/spi-rockchip.c` 核对。
-- **轮询方式**，TX 和 RX 的差距限制在 FIFO 深度以内，避免 RX 溢出。
+- 40 us 及以上的传输用**中断方式**：先填满 TX FIFO，打开 RX 阈值中断，线程睡眠到 DPC 唤醒，和 `spi-rockchip.c` 的 PIO 做法一样。
+  更短的传输仍然轮询。两种方式都把 TX 和 RX 的差距限制在 FIFO 深度以内（RK3576 上是 64，从 `VERSION` 读出），避免 RX 溢出。
+  FIFO 数据寄存器的访问不再每个字都做 DSB。
 - **片选通过 SER 控制**，整个传输期间保持有效。
 - **序列会被合并**成一个片选保持不变的全双工事务（写段变成 TX 字节，读段变成发送全零并采集 RX），
   先写后读的 SPI 设备期望的片选行为正是这样。
@@ -27,13 +29,13 @@ SFC0 是 SPI-NOR 闪存控制器，留给 UEFI；本驱动不处理它。
 |------|---------|
 | [hw.c](hw.c) | rockchip SPI 引擎（已核对）+ BAUDR 计算 |
 | [spb.c](spb.c) | SpbCx 回调：连接（解析 SpiSerialBus）、读/写/序列/全双工 |
-| [driver.c](driver.c) | DriverEntry、SpbCx 初始化、MMIO 映射 |
+| [driver.c](driver.c) | DriverEntry、SpbCx 初始化、MMIO 映射、中断 |
 | [rk3xspi_regs.h](rk3xspi_regs.h) | 寄存器映射和位定义 |
 
 ## 状态和限制
 
 - **只支持 8 位帧**（DataBitLength 必须为 8）；其他位宽会被拒绝。
 - 输入时钟假定为 `RK3XSPI_INPUT_CLK_HZ`（200 MHz，来自 `_DSD`，取偏保守的值，保证总线永不超频）；等 `_DSD` 单独导出后再从中读取。
-- 轮询方式，没有 DMA。对一般的 SPI 外设流量够用。
-- 驱动在 CM5-IO 和 TaishanPi 3M 上能启动。SPI 引擎已对照内核核对；SpbCx 的结构体和字段名来自 WDK 头文件
+- 没有 DMA。`_CRS` 里没有中断时，所有传输都轮询。
+- **已在 RG Vita Pro 上运行**（SPI1，1.4 MHz 的手柄 MCU，vitapad 每 4 ms 轮询一次）；已在 CI 里用 WDK 编译（`ci.yml`、`winpe.yml`）。SPI 引擎已对照内核核对；SpbCx 的结构体和字段名来自 WDK 头文件
   （`SPBCx.h`、`reshub.h`），编译时会检查。
