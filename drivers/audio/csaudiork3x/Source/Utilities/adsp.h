@@ -20,6 +20,7 @@ typedef struct _RK_TPLG {
     UINT32 mclk_fs;     // "rockchip,mclk-fs": mclk / fs set by the firmware
     UINT32 trcm;        // I2S/TDM only: 0 TX and RX clocks apart, 1 RX on
                         // the TX clocks, 2 TX on the RX clocks (rk-tplg.h)
+    UINT32 spdif;       // "rockchip,spdif": nonzero for the SPDIF transmitter (RK3576 spdif_tx3 into DP)
 } RK_TPLG, *PRK_TPLG;
 
 typedef struct _TPLG_INFO {
