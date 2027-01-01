@@ -42,6 +42,7 @@ Not from worproject. The vendor code is dual licensed; the option used is named:
 | `drivers/video/rk3xhdmirx/hdmirx_regs.h`, the HDMI RX register layout | mainline Linux drivers/media/platform/synopsys/hdmirx/snps_hdmirx.h, Rockchip Electronics | GPL-2.0 (file header) |
 | `drivers/video/rkvenc`, the RK3588 encoder's register values for H.264 and HEVC, start and error sequences | based on "media: rockchip: Add a VEPU580 stateless H.264/HEVC encoder driver for the RK3588", Arun Iyengar, linux-media, 2026-11-10 | GPL-2.0 (file headers) |
 | `tools/rkvenctest/rfc`, two files of that series for a test, unchanged | Arun Iyengar | GPL-2.0 (file headers) |
+| `tools/emmcbackup/miniz.c`, `miniz.h`, miniz 3.1.2, unchanged | Rich Geldreich, RAD Game Tools, Valve Software | MIT (file header) |
 
 Two entries have no explicit licence: `dwcsdhc` and `csaudiork3x`.
 

@@ -2,15 +2,17 @@
 
 English | [简体中文](video-encoder.zh-CN.md)
 
-On the JLCLab (LCKFB) TaishanPi 4M (RK3588), Windows programs can record
-H.264 and HEVC (H.265) with the chip's encoder. It is experimental and off by
-default. Both formats passed their test on that board.
+Windows programs can record H.264 and HEVC (H.265) with the chip's encoder.
+Both formats passed their test on the Indiedroid Nova (RK3588S) and the JLCLab
+(LCKFB) TaishanPi 4M (RK3588).
 
-It is not in release 0.8.1. Until the next release, take the driver package of
+On the Nova the image turns it on; nothing to do. On the TaishanPi 4M it is
+experimental and off by default, and not in release 0.8.1. Until the next
+release, take the driver package of
 the [`ci`](https://github.com/gahingwoo/woa-rockchip/releases/tag/ci) build,
 which is untested as a whole. The firmware must be newer than v1.1-tspi4m.1.
 
-## Turn it on
+## Turn it on (TaishanPi 4M)
 
 1. In the firmware setup, turn on *Video encoder (experimental)*.
 2. As administrator, in the folder of the
@@ -30,8 +32,11 @@ allow Store apps too.
 | Program | Uses it |
 |---|---|
 | ffmpeg | yes: `-c:v h264_mf -hw_encoding 1`, or `hevc_mf` for HEVC. Both tested on the board |
-| Other programs that ask Media Foundation for a hardware encoder | they should, not tested |
-| Programs that leave the choice to Windows | no: Windows prefers Microsoft's software encoder. Tested with its MP4 writer. Camera and Clipchamp may do the same, not tested |
+| Other programs that ask Media Foundation for a hardware encoder | yes, tested with our own tool |
+| Programs that use Windows' MP4 writer | yes, if they hand it their graphics device; otherwise Windows takes Microsoft's software encoder |
+| Game Bar | no: it needs NV12 textures, which the graphics driver does not give it yet |
+| Snipping Tool | not known: its recording could not be started in our test |
+| Camera, Clipchamp | not tested |
 | OBS 33.0.3 | no, it has no Media Foundation encoder. It needs [pull request 11993](https://github.com/obsproject/obs-studio/pull/11993) or a plugin |
 | Edge, Chrome | only with an unsafe switch, see below |
 
