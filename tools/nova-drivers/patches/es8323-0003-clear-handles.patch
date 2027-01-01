@@ -1,0 +1,26 @@
+From gahingwoo/woa-rockchip 4ba4a64: clear the I2C buffers handles when they are deleted.
+
+diff --git a/drivers/audio/codecs/es8323/spb.c b/drivers/audio/codecs/es8323/spb.c
+index 9cfa3bc..6f33e11 100644
+--- a/drivers/audio/codecs/es8323/spb.c
++++ b/drivers/audio/codecs/es8323/spb.c
+@@ -321,16 +321,19 @@ NTSTATUS Status indicating success or failure
+ 	if (SpbContext->SpbLock != NULL)
+ 	{
+ 		WdfObjectDelete(SpbContext->SpbLock);
++		SpbContext->SpbLock = NULL;
+ 	}
+ 
+ 	if (SpbContext->ReadMemory != NULL)
+ 	{
+ 		WdfObjectDelete(SpbContext->ReadMemory);
++		SpbContext->ReadMemory = NULL;
+ 	}
+ 
+ 	if (SpbContext->WriteMemory != NULL)
+ 	{
+ 		WdfObjectDelete(SpbContext->WriteMemory);
++		SpbContext->WriteMemory = NULL;
+ 	}
+ }
+ 

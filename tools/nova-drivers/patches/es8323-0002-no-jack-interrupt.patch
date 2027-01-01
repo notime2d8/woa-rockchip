@@ -1,0 +1,66 @@
+From: Nova port
+Subject: [PATCH] es8323: do not take the jack-detect interrupt
+
+The handler did nothing, and on the Nova the pin (GPIO4_A7) is header pin
+35. With this the driver works with and without a GpioInt in _CRS.
+
+Against worproject Rockchip-Windows-Drivers e00e70d.
+---
+--- a/drivers/audio/codecs/es8323/es8323.c
++++ b/drivers/audio/codecs/es8323/es8323.c
+@@ -689,16 +689,6 @@
+ 	return STATUS_SUCCESS;
+ }
+ 
+-BOOLEAN OnInterruptIsr(
+-	WDFINTERRUPT Interrupt,
+-	ULONG MessageID) {
+-	UNREFERENCED_PARAMETER(Interrupt);
+-	UNREFERENCED_PARAMETER(MessageID);
+-
+-	//DbgPrint("Jack Interrupt!\n");
+-	return TRUE;
+-}
+-
+ NTSTATUS
+ Es8323EvtDeviceAdd(
+ IN WDFDRIVER       Driver,
+@@ -709,7 +699,6 @@
+ 	WDF_IO_QUEUE_CONFIG           queueConfig;
+ 	WDF_OBJECT_ATTRIBUTES         attributes;
+ 	WDFDEVICE                     device;
+-	WDF_INTERRUPT_CONFIG interruptConfig;
+ 	WDFQUEUE                      queue;
+ 	UCHAR                         minorFunction;
+ 	PES8323_CONTEXT               devContext;
+@@ -820,28 +809,9 @@
+ 	}
+ 
+ 	//
+-	// Create an interrupt object for hardware notifications
++	// No interrupt object: the ES8388 has no jack detect and the Nova wires no
++	// detect line. The GpioInt older firmware lists is header pin 35.
+ 	//
+-	WDF_INTERRUPT_CONFIG_INIT(
+-		&interruptConfig,
+-		OnInterruptIsr,
+-		NULL);
+-	interruptConfig.PassiveHandling = TRUE;
+-
+-	status = WdfInterruptCreate(
+-		device,
+-		&interruptConfig,
+-		WDF_NO_OBJECT_ATTRIBUTES,
+-		&devContext->Interrupt);
+-
+-	if (!NT_SUCCESS(status))
+-	{
+-		Es8323Print(DEBUG_LEVEL_ERROR, DBG_PNP,
+-			"Error creating WDF interrupt object - %!STATUS!",
+-			status);
+-
+-		return status;
+-	}
+ 
+ 	devContext->FxDevice = device;
+ 
