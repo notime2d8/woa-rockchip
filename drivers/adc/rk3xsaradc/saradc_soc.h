@@ -44,12 +44,20 @@ typedef struct _SARADC_SOC {
     unsigned int Bits;
     unsigned int Channels;
     unsigned int RegsMin;           /* the window must reach this far */
+    /* The controller reset RSTC does in AML, for the driver to do itself
+     * once RSTC has shown the firmware offers it: one CRU register written
+     * with its write-enable bits, so no other bit of it moves. 0 = only
+     * through RSTC. RK3576: SOFTRST_CON13 [6] presetn_saradc (Saradc.asl). */
+    unsigned long long ResetReg;
+    unsigned int ResetAssert;
+    unsigned int ResetRelease;
 } SARADC_SOC;
 
 static const SARADC_SOC SaradcSocTable[] = {
-    { "RKCP0ADC", RkSocRk3576, 0x2AE00000ULL, SaradcLayoutV2, 12, 8, 0x140 },
-    { "RKCP6ADC", RkSocRk3566, 0xFE720000ULL, SaradcLayoutV1, 10, 8, 0x10 },
-    { "RKCP0ADC", RkSocRk3588, 0xFEC10000ULL, SaradcLayoutV2, 12, 8, 0x140 },
+    { "RKCP0ADC", RkSocRk3576, 0x2AE00000ULL, SaradcLayoutV2, 12, 8, 0x140,
+      0x27200A34ULL, 0x00400040u, 0x00400000u },
+    { "RKCP6ADC", RkSocRk3566, 0xFE720000ULL, SaradcLayoutV1, 10, 8, 0x10, 0, 0, 0 },
+    { "RKCP0ADC", RkSocRk3588, 0xFEC10000ULL, SaradcLayoutV2, 12, 8, 0x140, 0, 0, 0 },
 };
 
 #define SARADC_SOC_COUNT    (sizeof(SaradcSocTable) / sizeof(SaradcSocTable[0]))

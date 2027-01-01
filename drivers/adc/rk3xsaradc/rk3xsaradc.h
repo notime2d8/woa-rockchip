@@ -90,6 +90,13 @@ typedef struct _RKADC_CONTEXT {
     ULONG KeySamples;
     SARADC_DEBOUNCE KeyDebounce;
     SARADC_KEYARM KeyArm;           /* no key until seen released (start, resume) */
+    BOOLEAN HaveAuxKey;
+    ULONG AuxKeyChannel;
+    USHORT AuxKeyConsumer;
+    USHORT HidLastAuxConsumer;
+    SARADC_KEYMAP AuxKeymap;
+    SARADC_DEBOUNCE AuxKeyDebounce;
+    SARADC_KEYARM AuxKeyArm;
     BOOLEAN KeyArmSaved;            /* DiagKeysArmed written since the last arm */
     ULONGLONG DiagSavedMs;          /* when the Diag* values were last written */
     ULONG DiagSavedHidReports;      /* HidReports at that time */
@@ -105,6 +112,7 @@ typedef struct _RKADC_CONTEXT {
 
     /* the controller reset the firmware offers (Saradc.asl, RSTC) */
     BOOLEAN HaveReset;
+    PUCHAR ResetReg;                /* Soc->ResetReg mapped, or NULL: reset through RSTC */
     ULONG LastChannel;
     ULONG Resets;
 
@@ -133,7 +141,7 @@ VOID RkAdcReadConfig(_In_ PRKADC_CONTEXT ctx);
 /* hid.c */
 extern const UCHAR RkAdcReportDescriptor[];
 extern const USHORT RkAdcReportDescriptorLength;
-VOID RkAdcHidReport(_In_ PRKADC_CONTEXT ctx, _In_ int key);
+VOID RkAdcHidReport(_In_ PRKADC_CONTEXT ctx);
 
 /* jack.c */
 _IRQL_requires_(PASSIVE_LEVEL)
