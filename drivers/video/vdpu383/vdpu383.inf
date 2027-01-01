@@ -9,7 +9,7 @@
 ;
 ; Also binds ACPI\RKCP0381, the RK3588's two VDPU381 cores (rkvdec0/1), which
 ; edk2-rk3588 publishes when "Video decoder (experimental)" is enabled; the
-; driver then runs core 0 with the VDPU381 register file (driver.c,
+; driver then runs them with the VDPU381 register file (driver.c,
 ; V38xSetVariant).
 ;
 ; And ACPI\RKCP0981, the RK3588's AV1 decoder (a Verisilicon block with its

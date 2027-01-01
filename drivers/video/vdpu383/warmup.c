@@ -149,6 +149,7 @@ V383WarmupRun(
     _Out_ VDPU383_WARMUP_RESULT *R
     )
 {
+    PV383_CORE core = &Ctx->Core[0];
     ULONG i, irq = 0;
 
     RtlZeroMemory(R, sizeof(*R));
@@ -158,22 +159,22 @@ V383WarmupRun(
     R->buffer_dma = (ULONG)Ctx->WarmPa.QuadPart;
 
     /* disable hardware irq */
-    V383Wr(Ctx, 0x58, 0x00008000);
+    V383Wr(core, 0x58, 0x00008000);
 
     /* set link registers */
-    V383Wr(Ctx, 0x54, 0x0007ffff);                                  /* ip time out */
-    V383Wr(Ctx, 0x00, 0x00010001);                                  /* ccu mode */
-    V383Wr(Ctx, 0x04, (ULONG)Ctx->WarmPa.QuadPart + HACK_REG_NODE_OFFSET);   /* addr */
-    V383Wr(Ctx, 0x08, 0x00000001);                                  /* link mode */
-    V383Wr(Ctx, 0x18, 0x00000001);                                  /* link en */
+    V383Wr(core, 0x54, 0x0007ffff);                                  /* ip time out */
+    V383Wr(core, 0x00, 0x00010001);                                  /* ccu mode */
+    V383Wr(core, 0x04, (ULONG)Ctx->WarmPa.QuadPart + HACK_REG_NODE_OFFSET);   /* addr */
+    V383Wr(core, 0x08, 0x00000001);                                  /* link mode */
+    V383Wr(core, 0x18, 0x00000001);                                  /* link en */
 
     /* enable hardware */
     __dsb(_ARM64_BARRIER_SY);
-    V383Wr(Ctx, 0x0c, 0x01);                                        /* config link */
+    V383Wr(core, 0x0c, 0x01);                                        /* config link */
 
     /* wait hardware: readl_relaxed_poll_timeout_atomic(0x48, irq_val, irq_val, 1, 500) */
     for (i = 0; i < 500; i++) {
-        irq = V383Rd(Ctx, 0x48);
+        irq = V383Rd(core, 0x48);
         if (irq)
             break;
         KeStallExecutionProcessor(1);
@@ -181,19 +182,19 @@ V383WarmupRun(
     R->polls = i;
     R->irq = irq;
     R->timed_out = irq ? 0 : 1;
-    R->status = V383Rd(Ctx, 0x4c);
+    R->status = V383Rd(core, 0x4c);
 
     /* clear irq and status */
-    V383Wr(Ctx, 0x48, 0xffff0000);
-    V383Wr(Ctx, 0x4c, 0xffff0000);
+    V383Wr(core, 0x48, 0xffff0000);
+    V383Wr(core, 0x4c, 0xffff0000);
 
     /* reset register */
-    V383Wr(Ctx, 0x00, 0x00000000);          /* ccu mode */
-    V383Wr(Ctx, 0x08, 0x00000000);          /* link mode */
-    V383Wr(Ctx, 0x18, 0x00000000);          /* link en */
+    V383Wr(core, 0x00, 0x00000000);          /* ccu mode */
+    V383Wr(core, 0x08, 0x00000000);          /* link mode */
+    V383Wr(core, 0x18, 0x00000000);          /* link en */
 
     /* enable irq */
-    V383Wr(Ctx, 0x58, 0x00000000);
+    V383Wr(core, 0x58, 0x00000000);
     KeStallExecutionProcessor(5);
 
     V383_LOG("warm-up: %s, irq 0x%08x status 0x%08x after %u polls",
