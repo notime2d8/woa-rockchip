@@ -1,8 +1,8 @@
 /*
  * Register dump for the ES8388 on an RK3576 SAI (RKCP8388 only).
  *
- * Every 2 s while the codec is in D0 (for at most 10 minutes after each
- * power-up), the driver writes into its "Device Parameters" key,
+ * Twice after each power-up of the codec, at once and 2 s later, the driver
+ * writes into its "Device Parameters" key,
  *   HKLM\SYSTEM\CurrentControlSet\Enum\ACPI\RKCP8388\0\Device Parameters:
  *
  *   Es8388Regs      REG_BINARY  codec registers 0x00..0x34, one byte each
@@ -25,8 +25,6 @@
  * iomux/pull, GPIO4 data and direction, PD_AUDIO status, the SAI1 block and
  * the PL330 DMA0 status of SAI1's channels.
  *
- * Diagnostics, to be removed once audio works.
- *
  * Copyright (c) 2026, Jiaxing Hu <gahing@gahingwoo.com>
  * SPDX-License-Identifier: MIT
  */
@@ -35,7 +33,7 @@
 #include <ntstrsafe.h>
 
 #define DIAG_PERIOD_MS      2000
-#define DIAG_MAX_DUMPS      300         // 10 minutes
+#define DIAG_MAX_DUMPS      2
 #define ES8388_LAST_REG     0x34
 
 static const ULONG DiagSocRegs[] = {
@@ -131,18 +129,22 @@ static VOID Es8388DiagWork(_In_ WDFWORKITEM workItem) {
 	WDFDEVICE device = (WDFDEVICE)WdfWorkItemGetParentObject(workItem);
 	PES8323_CONTEXT pDevice = GetDeviceContext(device);
 
-	pDevice->DiagCount++;
-	Es8388DiagDump(pDevice);
+	// The register dump stops after DIAG_MAX_DUMPS; the settings are
+	// followed for as long as the codec is up.
+	if (pDevice->DiagCount < DIAG_MAX_DUMPS) {
+		pDevice->DiagCount++;
+		Es8388DiagDump(pDevice);
+	}
+	Es8388SpeakerBoostPoll(pDevice);
+	Es8388HeadphoneBoostPoll(pDevice);
+	Es8388MicGatePoll(pDevice);
+	Es8388SpeakerIdleApply(pDevice);
 }
 
 static VOID Es8388DiagTimer(_In_ WDFTIMER timer) {
 	WDFDEVICE device = (WDFDEVICE)WdfTimerGetParentObject(timer);
 	PES8323_CONTEXT pDevice = GetDeviceContext(device);
 
-	if (pDevice->DiagCount >= DIAG_MAX_DUMPS) {
-		WdfTimerStop(timer, FALSE);
-		return;
-	}
 	WdfWorkItemEnqueue(pDevice->DiagWorkItem);
 }
 
