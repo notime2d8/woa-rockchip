@@ -57,7 +57,10 @@ RK3576 H.264/HEVC/VP9/AV1 解码器（RKVDEC，Rockchip 的叫法是 VDPU383）�
 | `WarmupAtD0` | 1 | 每次进入 D0 和 IP 复位时运行预热解码。0：从不运行（H.264 会出错，直到运行 `vdpu383test warmup`） |
 | `Iommu` | 1 | 缓冲区经解码器 IOMMU 映射。0：4 GiB 以下的物理连续缓冲区，关闭分页（大 surface 会以错误 1450 失败） |
 | `WakeBoost` | 1 | 解码完成时，等待解码的线程获得视频 I/O 的优先级提升。0：不提升 |
-| `UserAccess` | 0 | 谁能从用户态打开 `\\.\VDPU383`。0：SYSTEM 和管理员，一个句柄。1：所有用户，多个句柄。2：低完整性进程也可以。为 1 或 2 时忽略 `VDPU383_RUN_NO_ADDR_CHECK`，每个句柄最多持有 384 MiB。播放器都不需要它：它们经显示驱动解码（见下面的会话） |
+| `IdlePowerDownMs` | 3000 | 这么多毫秒没有解码后，设备进入 D3，时钟降到父时钟的 1/32；下一帧到来时恢复。0：始终工作。1 到 999 按 1000 处理 |
+| `HungPictureMs` | 500 | 一帧超过这个毫秒数即视为挂死，解码器被复位。特别大的图像（亮度超过 12 MiB）和码流会多给时间，但不超过调用者要求的时间（显示驱动为 2 s）。0：用调用者的时间 |
+| `SecondCore` | 1 | RK3588：显示驱动会话的解码使用空闲的那个 VDPU381 核心，两个视频可同时解码。core 1 平时休眠，core 0 忙时才唤醒，`IdlePowerDownMs` 内未使用则再次休眠。0：只用 core 0 |
+| `UserAccess` | 0 | 谁能从用户态打开 `\\.\VDPU383`。0：SYSTEM 和管理员，一个句柄。1：所有用户，多个句柄。2：低完整性进程也可以。为 1 或 2 时忽略 `VDPU383_RUN_NO_ADDR_CHECK`，拒绝 `WRITE_REGS`，每个句柄最多持有 384 MiB。播放器都不需要它：它们经显示驱动解码（见下面的会话） |
 
 `UserAccess` 1 和 2 只用于测试板，作为显示驱动路径的退路。这个接口允许调用者写解码器寄存器；驱动检查每个地址寄存器都指向该句柄自己的缓冲区，
 但不检查解码器是否停留在缓冲区内。用户态句柄共用一个 IOMMU 页目录，所以一个进程能碰到另一个进程的缓冲区；
@@ -185,9 +188,9 @@ python3 compare-regs.py capture/CABA3_SVA_B/regs-pic-0003.txt win.txt --picture 
 
 `vdpu383test --null decode ...` 在任何 PC 上都能得到同样的寄存器文件，只是缓冲区地址是编造的。
 
-## RK3588（VDPU381）：core 0 上的 H.264、HEVC Main、VP9 profile 0
+## RK3588（VDPU381）：H.264、HEVC Main、VP9 profile 0
 
-同一个驱动也绑定 `ACPI\RKCP0381`（edk2-rk3588 v1.1-tspi4m.1 或更新，固件设置项 "Video decoder (experimental)"），用 VDPU381 的寄存器布局跑 core 0（rkvdec0）。
+同一个驱动也绑定 `ACPI\RKCP0381`（edk2-rk3588 v1.1-tspi4m.1 或更新，固件设置项 "Video decoder (experimental)"），用 VDPU381 的寄存器布局驱动它的两个核心（rkvdec0/1，见 `SecondCore`）。
 2026-12-20 在 TaishanPi 4M（Windows 11 26H2）上板测：H.264 六个一致性码流逐位一致；HEVC 75/75；VP9 除小于 32 像素的帧和 vp90-2-16-intra-only（已知问题）外通过。
 Edge、Chrome、ffmpeg 通过 wddm-mali 的 D3D11 解码器使用它。AV1（RK3588 上是另一个硬件块）、10 bit 和小于 32x32 像素的 VP9 走软件解码。
 测试方法同 RK3576（`h264-regression.ps1`、`hevc-conformance.ps1`、`vp9-conformance.ps1`），没有 warm-up；解码失败后通过固件（`\_SB.VDEC.CRST`）复位解码核。细节见英文版。

@@ -18,6 +18,8 @@
 #include "lib/vpu981_av1.h"     /* the RK3588 AV1 decoder (registers, IOMMU) */
 #include "vdpu383_import.h"
 #include "vdpu383_check.h"
+#include "vdpu383_policy.h"
+#include "vdpu383_cores.h"
 #include "../../include/rk_devmem.h"   /* uncached DMA memory: aligned accesses */
 
 #define V383_LOG(fmt, ...) \
@@ -59,9 +61,6 @@
 #define V383_IOVA_PAGES         0x100000u           /* 4 GiB / 4 KiB */
 #define V383_IOVA_FIRST         0x01000000u         /* 16 MiB */
 #define V383_PT_COUNT           1024u
-/* more page faults than this in one decode: the IOMMU interrupt is masked
- * until the decode has been stopped, so a runaway core cannot storm */
-#define V383_MMU_FAULTS_PER_RUN 32
 
 /*
  * One IOMMU directory and its page tables (made on first use). Dom0 is the
@@ -82,6 +81,7 @@ typedef struct _V383_DOMAIN {
  * process Pid; vdpu383_check.h). */
 typedef struct _V383_FILE {
     BOOLEAN         Session;
+    BOOLEAN         Closed;         /* cleanup ran: nothing may be added (AllocLock) */
     BOOLEAN         CountedUser;    /* a user-mode open counted against UserAccess 0's one handle */
     HANDLE          Pid;
     PV383_DOMAIN    Dom;            /* session: its directory, NULL with the IOMMU off */
@@ -104,7 +104,8 @@ typedef struct _V383_ALLOC {
     ULONG           Dma;        /* what the decoder is given: IO address or physical */
     SIZE_T          Size;
     PMDL            Mdl;
-    PVOID           UserVa;
+    PVOID           UserVa;     /* V383MapLock */
+    LIST_ENTRY      MapLink;    /* in V383Maps while UserVa is there */
     /* IOCTL_VDPU383_IMPORT: another driver's pages at Dma (Iova TRUE, no
      * Mdl, no UserVa, no Process). Dead: the exporter took them back (or
      * they were never entered), the entries are clear, the IO addresses
@@ -114,16 +115,64 @@ typedef struct _V383_ALLOC {
     ULONG64         Token;
 } V383_ALLOC, *PV383_ALLOC;
 
-/* Contiguous memory one open handle may hold (V383Alloc). */
-#define V383_MAX_PER_FILE   (384u * 1024 * 1024)
-
 /* The decoders this driver runs (DEVICE_CONTEXT.Ip, VDPU383_INFO.ip). */
 #define V38X_IP_VDPU383     383     /* RK3576 RKVDEC, ACPI\RKCP0383 */
-#define V38X_IP_VDPU381     381     /* RK3588 rkvdec0 (core 0 of ACPI\RKCP0381) */
+#define V38X_IP_VDPU381     381     /* RK3588 rkvdec0 and 1 (ACPI\RKCP0381) */
 #define V38X_IP_VPU981      981     /* RK3588 AV1 decoder, ACPI\RKCP0981 (lib/vpu981_av1.h) */
+
+/*
+ * One decoder core: its registers, interrupts, IOMMU and clocks, and the
+ * decode it runs. Everything has Core[0]; the RK3588's VDPU381 also has
+ * Core[1] (Device Parameters SecondCore), for a decode that finds core 0
+ * busy. Whoever holds the core's gate (vdpu383_cores.h) has all of it.
+ */
+typedef struct _V383_CORE {
+    struct _DEVICE_CONTEXT *Dev;
+    ULONG           Index;
+    PUCHAR          Regs;
+    SIZE_T          RegsLen;
+    PHYSICAL_ADDRESS RegsPa;
+    WDFINTERRUPT    DecInterrupt;
+    WDFINTERRUPT    MmuInterrupt;
+
+    /* Core 1 only. Up: its clocks run at full rate and its IOMMU is on; no
+     * register of it is touched otherwise. Checked: the firmware said that
+     * it has power and clocks (V383SecondUp). */
+    BOOLEAN         Up;
+    BOOLEAN         Checked;
+    LONGLONG        LastQpc;            /* end of its last decode */
+    ULONG           Runs, Fails, Ups;
+
+    BOOLEAN         ClkSlow;            /* its dividers are at their largest; ClkSaved has the firmware's */
+    ULONG           ClkSaved[3];
+
+    BOOLEAN         MmuLive;            /* in D0 with paging on: TLB zaps go to the hardware (MmuLock) */
+    PV383_DOMAIN    ActiveDom;          /* the directory its IOMMU is given (MmuLock) */
+
+    KEVENT          RunDone;
+    volatile LONG   RunPending;
+    ULONG           RunIrq;
+    ULONG           RunStatus;
+    LONGLONG        RunIsrQpc;          /* the run's interrupt, KeQueryPerformanceCounter */
+    volatile LONG   RunMmuFaults;       /* fault interrupts while the current decode is pending */
+    volatile LONG   MmuFaultBurst;      /* fault interrupts since the run started or the IOMMU was set up */
+    ULONG           RunFaultAddr;
+    ULONG           RunFaultStatus;
+    UCHAR           Facts;              /* V383_FACTS_*: how V383CoreFact writes */
+    VDPU383_RUN_IN  RunIn;              /* the decode's own copy of its request */
+} V383_CORE, *PV383_CORE;
+
+#define V383_FACTS_FLUSH 0                     /* to the disk at once */
+#define V383_FACTS_LAZY 1
+#define V383_FACTS_NONE 2
 
 typedef struct _DEVICE_CONTEXT {
     WDFDEVICE       Device;
+
+    V383_CORE       Core[V383_MAX_CORES];
+    V383_CORES      Cores;          /* the cores' gates, and how many are used */
+    ULONG           Version;        /* core 0's, read at D0 entry; core 1 must have the same */
+    ULONG           SecondCore;     /* Device Parameters SecondCore, default 1 (VDPU381) */
 
     /* Which decoder, from the hardware ID (V383EvtDeviceAdd), and what
      * differs: the IOMMU instances (+0x800/+0x900 on the VDPU383,
@@ -133,9 +182,6 @@ typedef struct _DEVICE_CONTEXT {
     ULONG           NumRegs;
     ULONG           FuncOff;        /* register 0 of the function block: 0x100, the AV1 decoder 0 */
     ULONG           RegBlock;       /* bytes of Regs mapped: 4 KiB, the AV1 decoder 0x800 */
-    PUCHAR          Regs;
-    SIZE_T          RegsLen;
-    PHYSICAL_ADDRESS RegsPa;
     /* The AV1 decoder's IOMMU (vsi-iommu, its own block, memory resource
      * 1) and the page holding its "TLB array" entry, which names the
      * directory in use */
@@ -148,15 +194,7 @@ typedef struct _DEVICE_CONTEXT {
     PHYSICAL_ADDRESS SramPa;
     ULONG           SramLen;
 
-    WDFINTERRUPT    DecInterrupt;
-    WDFINTERRUPT    MmuInterrupt;
     BOOLEAN         InterruptsConnected;
-
-    KEVENT          RunDone;
-    volatile LONG   RunPending;
-    ULONG           RunIrq;
-    ULONG           RunStatus;
-    LONGLONG        RunIsrQpc;          /* the run's interrupt, KeQueryPerformanceCounter */
     ULONG           WakeBoost;          /* Device Parameters WakeBoost: boost the waiting thread */
 
     /* statistics, GET_INFO */
@@ -164,11 +202,23 @@ typedef struct _DEVICE_CONTEXT {
     volatile LONG   MmuIrqCount;
     ULONG           LastIrq, LastStatus;
     ULONG           MmuLastStatus[2], MmuLastFault[2];
-    ULONG           Runs, Timeouts;
+    volatile LONG   Runs, Timeouts;
+    volatile LONG   RunFails;                  /* runs that did not end VDPU383_RUN_OK */
+    ULONG           RunMaxUs;                  /* slowest run (us) */
     ULONG           CoreResets, CoreResetFails;     /* VDPU381: firmware CRU resets (V381CoreReset) */
 
     /* breadcrumbs (Device Parameters), settings */
     volatile LONG   StepSeq;
+    ULONG           HungMs;         /* Device Parameters HungPictureMs (v383_hung_ms) */
+
+    /* idle power-down (V383EvtD0Exit). Quiet: no breadcrumbs, whose registry
+     * flushes would hold up the first picture after a pause. */
+    ULONG           IdleMs;         /* Device Parameters IdlePowerDownMs, 0: off */
+    BOOLEAN         IdleExit;       /* the last D0 exit was an idle one */
+    BOOLEAN         Quiet;
+    ULONG           IdleDowns;
+    ULONG           WakeUs;         /* D0 entry after the last idle power-down */
+    volatile ULONG  *Cru;           /* first page of the CRU: the decoder's dividers */
     ULONG           WarmupAtD0;     /* Device Parameters WarmupAtD0, default 1: at D0 entry and after an IP reset */
     ULONG           WarmRuns;       /* warm-ups the driver ran by itself */
     ULONG           UserAccess;     /* Device Parameters UserAccess, default 0 (EvtDeviceAdd) */
@@ -185,34 +235,28 @@ typedef struct _DEVICE_CONTEXT {
      * IOMMU commands. */
     ULONG           IommuSetting;
     BOOLEAN         IommuOn;
-    BOOLEAN         MmuLive;        /* in D0 with paging on: TLB zaps go to the hardware */
     BOOLEAN         SramMapped;
     ULONG           WarmMappedIova; /* the warm-up buffer's identity mapping, or 0 */
     FAST_MUTEX      MmuLock;
     V383_DOMAIN     Dom0;
-    PV383_DOMAIN    ActiveDom;      /* the directory the IOMMU is given (MmuLock) */
     ULONG           DomainSwitches;
     RTL_BITMAP      IovaMap;
     PULONG          IovaBits;
     ULONG           IovaHint;
     ULONG           IovaPagesMapped;
     ULONG           MmuEnables;
-    volatile LONG   RunMmuFaults;   /* fault interrupts during the current decode */
-    ULONG           RunFaultAddr;
-    ULONG           RunFaultStatus;
-    volatile LONG   MmuFaults;      /* all of them */
+    volatile LONG   MmuFaults;      /* page fault interrupts, all of them */
     ULONG           AllocFailures;
 
-    /* The decode gate: held across a decode (address check to completion),
-     * an import and a revoke, so the exporter's revoke returns only once
-     * the decoder no longer uses the pages. A synchronization event, not a
-     * mutex: the registry breadcrumbs of a run need PASSIVE_LEVEL. Taken
+    /* The decode gates (Cores): a core's is held across a decode (address
+     * check to completion), all of them by an import and a revoke, so the
+     * exporter's revoke returns only once no core uses the pages. Taken
      * before AllocLock and MmuLock. */
-    KEVENT          RunGate;
     ULONG           Imports, Revokes, ImportFailures;
 
     /* sessions (vdpu383_check.h) and user-mode opens, under AllocLock */
-    ULONG           Sessions, SessionsMade, SessionRuns, SessionRefused;
+    ULONG           Sessions, SessionsMade, SessionRefused;
+    volatile LONG   SessionRuns;
     ULONG           UserOpens;
 
     /* DMA buffers handed to user mode */
@@ -225,12 +269,12 @@ typedef struct _DEVICE_CONTEXT {
 
 WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(DEVICE_CONTEXT, GetContext)
 
-static __forceinline ULONG V383Rd(PDEVICE_CONTEXT c, ULONG off)
+static __forceinline ULONG V383Rd(PV383_CORE c, ULONG off)
 {
     return READ_REGISTER_ULONG((volatile ULONG *)(c->Regs + off));
 }
 
-static __forceinline VOID V383Wr(PDEVICE_CONTEXT c, ULONG off, ULONG v)
+static __forceinline VOID V383Wr(PV383_CORE c, ULONG off, ULONG v)
 {
     WRITE_REGISTER_ULONG((volatile ULONG *)(c->Regs + off), v);
 }
@@ -247,6 +291,7 @@ static __forceinline VOID V981MmuWr(PDEVICE_CONTEXT c, ULONG off, ULONG v)
 
 /* driver.c */
 VOID V383Crumb(_In_ PDEVICE_CONTEXT Ctx, _In_ PCWSTR Step);
+VOID V383CoreFact(_In_ PV383_CORE Core, _In_ PCWSTR Name, _In_ ULONG Value);
 VOID V383Fact(_In_ PDEVICE_CONTEXT Ctx, _In_ PCWSTR Name, _In_ ULONG Value);
 
 /* warmup.c */

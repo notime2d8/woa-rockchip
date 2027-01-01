@@ -62,7 +62,10 @@ when the device starts (restart the device or reboot after a change):
 | `WarmupAtD0` | 1 | run the warm-up decode at every D0 entry and IP reset. 0: never (H.264 is then wrong until `vdpu383test warmup` runs) |
 | `Iommu` | 1 | map buffers through the decoder IOMMU. 0: physically contiguous buffers below 4 GiB, paging off (large surfaces fail with error 1450) |
 | `WakeBoost` | 1 | the thread waiting for a decode gets a video I/O priority boost when it completes. 0: no boost |
-| `UserAccess` | 0 | Who may open `\\.\VDPU383` from user mode. 0: SYSTEM and administrators, one handle. 1: every user, many handles. 2: low-integrity processes too. With 1 or 2, `VDPU383_RUN_NO_ADDR_CHECK` is ignored and each handle may hold at most 384 MiB. Players need none of it: they decode through the display driver (sessions, below) |
+| `IdlePowerDownMs` | 3000 | after this long without a picture the device goes to D3 and its clocks to a 32nd of their parent; the next picture brings it back. 0: always on. 1 to 999 count as 1000 |
+| `HungPictureMs` | 500 | a picture that takes longer has hung and the decoder is reset. Very large pictures (luma over 12 MiB) and streams get more, never more than the caller asked for (the display driver: 2 s). 0: the caller's time |
+| `SecondCore` | 1 | RK3588: decodes of the display driver's sessions take whichever VDPU381 core is free, so two videos decode at once. Core 1 sleeps until a decode finds core 0 busy, and again after `IdlePowerDownMs` without one. 0: core 0 alone |
+| `UserAccess` | 0 | Who may open `\\.\VDPU383` from user mode. 0: SYSTEM and administrators, one handle. 1: every user, many handles. 2: low-integrity processes too. With 1 or 2, `VDPU383_RUN_NO_ADDR_CHECK` is ignored, `WRITE_REGS` is refused and each handle may hold at most 384 MiB. Players need none of it: they decode through the display driver (sessions, below) |
 
 `UserAccess` 1 and 2 are for test boards only, as a back-out for the
 display driver's path. The interface lets the caller write decoder
@@ -86,6 +89,11 @@ stops Windows):
 | `IommuSetting`, `IommuOn`, `MmuDte0`, `MmuEnableStatus0/1` | `Iommu` value read, whether paging came on, directory register, status after enable (bit 0 = paging) |
 | `ClkCpllMhz`, `ClkGpllMhz`, `ClkSel89`..`ClkSel94`, `ClkAclk0Mhz`, `ClkCabac0Mhz`, `ClkCore0Mhz` | RK3588 only: the decoder clocks the firmware left, read from the CRU |
 | `LastMmuFaultAddr` | IO address of the last IOMMU fault |
+| `IdleMsInUse`, `IdleStatus` | `IdlePowerDownMs` as used (0: off), and what KMDF said to it |
+| `IdlePowerDowns`, `IdleWakeUs` | idle power-downs since the start, and the D0 entry after the one before in us; written at each power-down. `LastStep` is `D0Exit: idle` from the first one on, so after a hang it also stands for the way back |
+| `LastFailUs`, `LastFailWaitMs` | the last failed decode: how long it ran, how long it was allowed to |
+| `CoresInUse`, `Core1Firmware`, `Core1Version` | RK3588 only: cores decodes may go to; what the firmware said about core 1 (1 = powered and clocked) and its version register, at its first use |
+| `Core0Runs`, `Core1Runs`, `Core0Fails`, `Core1Fails`, `Core1Ups` | RK3588 only: decodes and failed ones of each core, times core 1 was woken; written at each idle power-down |
 | `LastImportStage`, `LastImportStatus`, `LastImportPages`, `LastImportExporterStatus`, `LastImportExporterPages`, `LastImportHandle`, `LastImportPid`, `ImportFailures`, `Imports` | last failed `IOCTL_VDPU383_IMPORT` (first 16 failures, then every 64th). Stage: 1 parameters or IOMMU off, 2 no memory, 3 refresh of an unknown import, 4 no free IO addresses, 5 no exporter (maliwddm did not start it), 6 exporter refused (its status; maliwddm's `VdecLast*` says why), 7 page count differs (asked vs exporter), 8 IOMMU entries |
 
 ## Sessions (interface 4)
@@ -99,7 +107,7 @@ session ([vdpu383_check.h](vdpu383_check.h)):
   register access, warm-up or reset);
 - has every address register of a decode checked against its own buffers
   and imports, never the SRAM, whatever its flags; no register read-back;
-  waits at most 2 s; imports only tokens given to its own process;
+  waits at most 2 s (`HungPictureMs` makes it less); imports only tokens given to its own process;
 - decodes with an IOMMU directory of its own that holds only its buffers,
   so the decoder cannot reach another session's or user handle's memory
   even past a buffer's end (the directory is switched before its decode);
@@ -238,10 +246,10 @@ python3 compare-regs.py capture/CABA3_SVA_B/regs-pic-0003.txt win.txt --picture 
 `vdpu383test --null decode ...` gives the same register file on any PC, with
 made-up buffer addresses.
 
-## RK3588 (VDPU381): H.264, HEVC Main, VP9 profile 0 on core 0
+## RK3588 (VDPU381): H.264, HEVC Main, VP9 profile 0
 
 The same driver binds `ACPI\RKCP0381` (edk2-rk3588, setup option "Video
-decoder (experimental)", firmware v1.1-tspi4m.1 or later) and runs core 0 (rkvdec0)
+decoder (experimental)", firmware v1.1-tspi4m.1 or later) and runs its cores (rkvdec0/1, `SecondCore`)
 with the VDPU381 register file (`lib/vdpu381_h264.c`, from mainline's
 `rkvdec-vdpu381-h264.c`). `vdpu383test info` shows the decoder kind
 (interface 5); `decode` picks the builder from it, `--ip 381` forces it.
