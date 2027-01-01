@@ -76,7 +76,8 @@ private:
         _In_ eDeviceType deviceType,
         _In_ PMDL mdl,
         _In_ IPortWaveRTStream* stream,
-        _In_ UINT32 byteCount
+        _In_ UINT32 byteCount,
+        _In_ UINT32 startOffset
     );
 
     STDMETHODIMP_(NTSTATUS) StartDMA(
@@ -94,6 +95,7 @@ private:
         _Out_ BOOLEAN* isJack
     );
     STDMETHODIMP_(BOOLEAN) IsSai();
+    STDMETHODIMP_(BOOLEAN) IsSpdif();
     STDMETHODIMP_(VOID) DiagEvent(_In_ BOOLEAN capture, _In_ ULONG id, _In_ ULONG value);
     STDMETHODIMP_(VOID) JackRegister(_In_ PPORTEVENTS PortEvents, _In_ ULONG PinId);
     STDMETHODIMP_(VOID) JackUnregister(_In_ PPORTEVENTS PortEvents);
@@ -588,7 +590,7 @@ Return Value:
     }
     IF_FAILED_JUMP(ntStatus, Done);
 
-    m_pHW->diagPdo = m_pPhysicalDeviceObject;
+    m_pHW->diag_init(m_pPhysicalDeviceObject);
 
     if (!m_pHW->ResourcesValidated())
     {
@@ -836,10 +838,11 @@ CAdapterCommon::PrepareDMA(
     _In_ eDeviceType deviceType,
     _In_ PMDL mdl,
     _In_ IPortWaveRTStream* stream,
-    _In_ UINT32 byteCount
+    _In_ UINT32 byteCount,
+    _In_ UINT32 startOffset
 ) {
     if (m_pHW) {
-        return  m_pHW->rk3x_program_dma(deviceType, mdl, stream, byteCount);
+        return  m_pHW->rk3x_program_dma(deviceType, mdl, stream, byteCount, startOffset);
     }
     return STATUS_NO_SUCH_DEVICE;
 }
@@ -904,6 +907,14 @@ STDMETHODIMP_(BOOLEAN)
 CAdapterCommon::IsSai()
 {
     return m_pHW ? m_pHW->isSai : FALSE;
+}
+
+//=============================================================================
+#pragma code_seg()
+STDMETHODIMP_(BOOLEAN)
+CAdapterCommon::IsSpdif()
+{
+    return m_pHW ? m_pHW->isSpdif : FALSE;
 }
 
 //=============================================================================
@@ -1262,17 +1273,10 @@ Note:
 {
     DPF_ENTER(("[CAdapterCommon::PowerChangeState]"));
 
-    // Notify all registered miniports of a power state change
-    PLIST_ENTRY le = NULL;
-    for (le = m_SubdeviceCache.Flink; le != &m_SubdeviceCache; le = le->Flink)
-    {
-        MINIPAIR_UNKNOWN *pRecord = CONTAINING_RECORD(le, MINIPAIR_UNKNOWN, ListEntry);
-
-        if (pRecord->PowerInterface)
-        {
-            pRecord->PowerInterface->PowerChangeState(NewState);
-        }
-    }
+    // Not the list of subdevices, as in Microsoft's sample: none of our
+    // miniports has a power interface, and the removal frees the list on
+    // another thread while PortCls may still be in here (this device goes to
+    // D3 by itself 3 s after the last sound).
 
     // is this actually a state change??
     //
@@ -1364,18 +1368,8 @@ Return Value:
 
     DPF_ENTER(("[CAdapterCommon::QueryPowerChangeState]"));
 
-    // query each miniport for it's power state, we're finished if even one indicates
-    // it cannot go to this power state.
-    PLIST_ENTRY le = NULL;
-    for (le = m_SubdeviceCache.Flink; le != &m_SubdeviceCache && NT_SUCCESS(status); le = le->Flink)
-    {
-        MINIPAIR_UNKNOWN *pRecord = CONTAINING_RECORD(le, MINIPAIR_UNKNOWN, ListEntry);
-
-        if (pRecord->PowerInterface)
-        {
-            status = pRecord->PowerInterface->QueryPowerChangeState(NewStateQuery);
-        }
-    }
+    // As in PowerChangeState: the list of subdevices is not touched here.
+    UNREFERENCED_PARAMETER(NewStateQuery);
 
     return status;
 } // QueryPowerChangeState
@@ -2074,6 +2068,12 @@ CAdapterCommon::Cleanup()
 {
     PAGED_CODE();
     DPF_ENTER(("[CAdapterCommon::Cleanup]"));
+    // From PnpHandler, before this device and then the bus device go:
+    // streams, ports and handles may outlive this, the registers do not.
+    if (m_pHW)
+    {
+        m_pHW->hw_quiesce();
+    }
     EmptySubdeviceCache();
 }
 

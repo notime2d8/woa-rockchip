@@ -19,6 +19,7 @@ Abstract:
 #include "speakertopo.h"
 #include "headphonetoptable.h"
 #include "hdmitoptable.h"
+#include "displaytoptable.h"
 #include "speakertoptable.h"
 #include "speakerwavtable.h"
 #include "hdmiwavtable.h"
@@ -160,7 +161,7 @@ ENDPOINT_MINIPAIR HdmiMiniports =
     L"TopologyHdmi",                                     // make sure this or the template name matches with KSNAME_TopologySpeaker in the inf's [Strings] section 
     NULL,                                                   // optional template name
     CreateMiniportTopologyCsAudioRk3x,
-    &HdmiTopoMiniportFilterDescriptor,
+    &HdmiNamedTopoMiniportFilterDescriptor,                 // presence from the display driver; named "HDMI"
     0, NULL,                                                // Interface properties
     L"WaveHdmi",                                         // make sure this or the template name matches with KSNAME_WaveSpeaker in the inf's [Strings] section
     NULL,                                                   // optional template name
@@ -173,7 +174,64 @@ ENDPOINT_MINIPAIR HdmiMiniports =
     SIZEOF_ARRAY(HdmiPinDeviceFormatsAndModes),
     SpeakerTopologyPhysicalConnections,
     SIZEOF_ARRAY(SpeakerTopologyPhysicalConnections),
-    ENDPOINT_NO_FLAGS,
+    ENDPOINT_JACK_PRESENCE,                                 // see hdmitoptable.h
+};
+
+//
+// HDMI fed by the RK3588's I2S/TDM block (i2s5_8ch): the wave filter and the
+// 16-bit format of the headphones, as rk3x_init runs that block. Its own
+// names, so that the INF does not give it the SAI's 32-bit format.
+//
+static
+ENDPOINT_MINIPAIR HdmiI2sMiniports =
+{
+    eOutputDevice,
+    L"TopologyHdmiI2s",
+    NULL,                                                   // optional template name
+    CreateMiniportTopologyCsAudioRk3x,
+    &HdmiNamedTopoMiniportFilterDescriptor,                 // presence from the display driver
+    0, NULL,                                                // Interface properties
+    L"WaveHdmiI2s",
+    NULL,                                                   // optional template name
+    CreateMiniportWaveRTCsAudioRk3x,
+    &SpeakerWaveMiniportFilterDescriptor,
+    0,                                                      // Interface properties
+    NULL,
+    SPEAKER_DEVICE_MAX_CHANNELS,
+    SpeakerPinDeviceFormatsAndModes,
+    SIZEOF_ARRAY(SpeakerPinDeviceFormatsAndModes),
+    SpeakerTopologyPhysicalConnections,
+    SIZEOF_ARRAY(SpeakerTopologyPhysicalConnections),
+    ENDPOINT_JACK_PRESENCE,                                 // see hdmitoptable.h
+};
+
+//
+// The DisplayPort endpoint (RK3576 spdif_tx3, RK3588 spdif_tx2 into the DisplayPort controller,
+// "rockchip,tplg" = "dp"): the HDMI endpoint's filters, format and presence
+// handling under its own interface names, so that the INF names it and a
+// board with both shows two different endpoints.
+//
+static
+ENDPOINT_MINIPAIR DpMiniports =
+{
+    eOutputDevice,
+    L"TopologyDp",
+    NULL,                                                   // optional template name
+    CreateMiniportTopologyCsAudioRk3x,
+    &DpNamedTopoMiniportFilterDescriptor,                   // presence from the display driver; named "USB-C monitor"
+    0, NULL,                                                // Interface properties
+    L"WaveDp",
+    NULL,                                                   // optional template name
+    CreateMiniportWaveRTCsAudioRk3x,
+    &HdmiWaveMiniportFilterDescriptor,                      // 24 in 32-bit, see hdmiwavtable.h
+    0,                                                      // Interface properties
+    NULL,
+    HDMI_DEVICE_MAX_CHANNELS,
+    HdmiPinDeviceFormatsAndModes,
+    SIZEOF_ARRAY(HdmiPinDeviceFormatsAndModes),
+    SpeakerTopologyPhysicalConnections,
+    SIZEOF_ARRAY(SpeakerTopologyPhysicalConnections),
+    ENDPOINT_JACK_PRESENCE,                                 // see hdmitoptable.h
 };
 
 //
@@ -288,6 +346,18 @@ static
 PENDPOINT_MINIPAIR  g_RenderHDMIEndpoints[] =
 {
     &HdmiMiniports
+};
+
+static
+PENDPOINT_MINIPAIR  g_RenderHdmiI2sEndpoints[] =
+{
+    &HdmiI2sMiniports
+};
+
+static
+PENDPOINT_MINIPAIR  g_RenderDpEndpoints[] =
+{
+    &DpMiniports
 };
 
 static
