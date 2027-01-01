@@ -1,0 +1,66 @@
+;
+; rkclock: the GPU and NPU speed of an RK3588.  Binds the firmware's \_SB.PERF
+; (ACPI\RKCP0C10, Perf.asl), which exists only where TF-A runs the service.
+;
+; Copyright (c) 2026, Notime2d8
+; SPDX-License-Identifier: BSD-2-Clause-Patent
+;
+
+[Version]
+Signature   = "$WINDOWS NT$"
+Class       = System
+ClassGuid   = {4D36E97D-E325-11CE-BFC1-08002BE10318}
+Provider    = %ProviderName%
+CatalogFile = rkclock.cat
+DriverVer   = 01/01/2026,0.1.0.1
+PnpLockdown = 1
+
+[DestinationDirs]
+DefaultDestDir = 13
+
+[SourceDisksNames]
+1 = %DiskName%,,,""
+
+[SourceDisksFiles]
+rkclock.sys = 1,,
+
+[Manufacturer]
+%ProviderName% = Standard,NT$ARCH$.10.0...22621
+
+[Standard.NT$ARCH$.10.0...22621]
+%DeviceDesc% = RkClock_Device, ACPI\RKCP0C10
+
+[RkClock_Device.NT]
+CopyFiles = RkClock_CopyFiles
+
+[RkClock_CopyFiles]
+rkclock.sys
+
+; Whoever is signed in may change the speeds, as in the power settings.
+[RkClock_Device.NT.HW]
+AddReg = RkClock_HwAddReg
+
+[RkClock_HwAddReg]
+HKR,,Security,,"D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GRGW;;;IU)"
+
+[RkClock_Device.NT.Services]
+AddService = rkclock, 0x00000002, RkClock_Service
+
+[RkClock_Service]
+DisplayName   = %ServiceName%
+ServiceType   = 1               ; SERVICE_KERNEL_DRIVER
+StartType     = 3               ; SERVICE_DEMAND_START
+ErrorControl  = 1               ; SERVICE_ERROR_NORMAL
+ServiceBinary = %13%\rkclock.sys
+
+[RkClock_Device.NT.Wdf]
+KmdfService = rkclock, RkClock_WdfSection
+
+[RkClock_WdfSection]
+KmdfLibraryVersion = $KMDFVERSION$
+
+[Strings]
+ProviderName = "Notime2d8"
+DiskName     = "rkclock installation disk"
+DeviceDesc   = "RK3588 GPU and NPU speed"
+ServiceName  = "RK3588 GPU and NPU Speed Driver"

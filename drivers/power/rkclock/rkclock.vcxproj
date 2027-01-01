@@ -1,0 +1,16 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Read by the driver build script (build.py) (sources, KMDF version);
+     not a full Visual Studio project. -->
+<Project DefaultTargets="Build" ToolsVersion="12.0" xmlns="http://schemas.microsoft.com/developer/msbuild/2003">
+  <PropertyGroup Label="Globals">
+    <RootNamespace>rkclock</RootNamespace>
+    <KMDF_VERSION_MAJOR>1</KMDF_VERSION_MAJOR>
+    <KMDF_VERSION_MINOR>15</KMDF_VERSION_MINOR>
+  </PropertyGroup>
+  <ItemGroup>
+    <ClCompile Include="rkclock.c" />
+  </ItemGroup>
+  <ItemGroup>
+    <ClInclude Include="clock_policy.h" />
+  </ItemGroup>
+</Project>
