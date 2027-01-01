@@ -1,0 +1,58 @@
+; es8316: the Everest ES8316 codec, headphones and headset microphone
+; (ACPI\ESSX8316).
+;
+; Copyright (c) 2026, Notime2d8
+; SPDX-License-Identifier: BSD-2-Clause AND BSD-3-Clause
+;
+
+[Version]
+Signature   = "$WINDOWS NT$"
+Class       = Media
+ClassGuid   = {4d36e96c-e325-11ce-bfc1-08002be10318}
+Provider    = %ProviderName%
+CatalogFile = es8316.cat
+DriverVer   = 01/01/2026,0.1.0.1
+PnpLockdown = 1
+
+[DestinationDirs]
+DefaultDestDir = 13
+
+[SourceDisksNames]
+1 = %DiskName%,,,""
+
+[SourceDisksFiles]
+es8316.sys = 1,,
+
+[Manufacturer]
+%ProviderName% = Standard,NT$ARCH$.10.0...22621
+
+[Standard.NT$ARCH$.10.0...22621]
+%DeviceDesc% = Es8316_Device, ACPI\ESSX8316
+
+[Es8316_Device.NT]
+CopyFiles = Es8316_CopyFiles
+
+[Es8316_CopyFiles]
+es8316.sys
+
+[Es8316_Device.NT.Services]
+AddService = es8316, 0x00000002, Es8316_Service
+
+[Es8316_Service]
+DisplayName   = %ServiceName%
+ServiceType   = 1               ; SERVICE_KERNEL_DRIVER
+StartType     = 3               ; SERVICE_DEMAND_START
+ErrorControl  = 1               ; SERVICE_ERROR_NORMAL
+ServiceBinary = %13%\es8316.sys
+
+[Es8316_Device.NT.Wdf]
+KmdfService = es8316, Es8316_WdfSection
+
+[Es8316_WdfSection]
+KmdfLibraryVersion = $KMDFVERSION$
+
+[Strings]
+ProviderName = "Notime2d8"
+DiskName     = "es8316 installation disk"
+DeviceDesc   = "Everest ES8316 headphone codec"
+ServiceName  = "Everest ES8316 Codec Driver"
