@@ -175,6 +175,11 @@ GetRKTplg(
 			else if (CHECK_STR(dsdParameterName, "rockchip,mclk-fs")) {
 				copyDSDParamNum(dsdParameterData, &rkTplg->mclk_fs);
 			}
+			// The device is a Rockchip SPDIF transmitter, not an I2S/TDM or SAI
+			// block (RK3576 spdif_tx3, the DisplayPort controller's audio input).
+			else if (CHECK_STR(dsdParameterName, "rockchip,spdif")) {
+				copyDSDParamNum(dsdParameterData, &rkTplg->spdif);
+			}
 			// RK3566/RK3568 I2S/TDM: the device tree's TRCM properties,
 			// as booleans (any nonzero value).  The firmware has already
 			// set the GRF half of it (which mclk leaves the pin).

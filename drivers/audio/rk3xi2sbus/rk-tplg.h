@@ -17,6 +17,7 @@ typedef struct _RK_TPLG {
 	UINT32 trcm;		// I2S/TDM only: 0 separate TX and RX clocks, 1 RX
 				// on the TX clocks ("rockchip,trcm-sync-tx-only"),
 				// 2 TX on the RX clocks ("rockchip,trcm-sync-rx-only")
+	UINT32 spdif;		// "rockchip,spdif": nonzero for the SPDIF transmitter (RK3576 spdif_tx3 into DP)
 } RK_TPLG, *PRK_TPLG;
 
 NTSTATUS GetRKTplg(WDFDEVICE FxDevice, RK_TPLG *rkTplg);
