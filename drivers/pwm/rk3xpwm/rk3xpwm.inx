@@ -1,0 +1,67 @@
+;
+; rk3xpwm: the RK3588's PWM channels on the Indiedroid Nova's 40-pin header
+; for Windows.Devices.Pwm.  Binds the firmware's \_SB.PWM2, PWM7, PWM9, PW12
+; and PW15 (ACPI\RKCP3008, HeaderGpio.asl).
+;
+; Copyright (c) 2026, Notime2d8
+; SPDX-License-Identifier: BSD-2-Clause-Patent
+;
+
+[Version]
+Signature   = "$WINDOWS NT$"
+Class       = System
+ClassGuid   = {4D36E97D-E325-11CE-BFC1-08002BE10318}
+Provider    = %ProviderName%
+CatalogFile = rk3xpwm.cat
+DriverVer   = 01/01/2026,0.1.0.1
+PnpLockdown = 1
+
+[DestinationDirs]
+DefaultDestDir = 13
+
+[SourceDisksNames]
+1 = %DiskName%,,,""
+
+[SourceDisksFiles]
+rk3xpwm.sys = 1,,
+
+[Manufacturer]
+%ProviderName% = Standard,NT$ARCH$.10.0...22621
+
+[Standard.NT$ARCH$.10.0...22621]
+%DeviceDesc% = Rk3xPwm_Device, ACPI\RKCP3008
+
+[Rk3xPwm_Device.NT]
+CopyFiles = Rk3xPwm_CopyFiles
+
+[Rk3xPwm_CopyFiles]
+rk3xpwm.sys
+
+; Everyone signed in, and store apps, may use the pins, as with rhproxy.
+[Rk3xPwm_Device.NT.HW]
+AddReg = Rk3xPwm_HwAddReg
+
+[Rk3xPwm_HwAddReg]
+HKR,,Security,,"D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GRGW;;;BU)(A;;GRGW;;;AC)"
+
+[Rk3xPwm_Device.NT.Services]
+AddService = rk3xpwm, 0x00000002, Rk3xPwm_Service
+
+[Rk3xPwm_Service]
+DisplayName   = %ServiceName%
+ServiceType   = 1               ; SERVICE_KERNEL_DRIVER
+StartType     = 3               ; SERVICE_DEMAND_START
+ErrorControl  = 1               ; SERVICE_ERROR_NORMAL
+ServiceBinary = %13%\rk3xpwm.sys
+
+[Rk3xPwm_Device.NT.Wdf]
+KmdfService = rk3xpwm, Rk3xPwm_WdfSection
+
+[Rk3xPwm_WdfSection]
+KmdfLibraryVersion = $KMDFVERSION$
+
+[Strings]
+ProviderName = "Indiedroid Nova test drivers"
+DiskName     = "rk3xpwm installation disk"
+DeviceDesc   = "Rockchip PWM (40-pin header)"
+ServiceName  = "Rockchip PWM Driver"
