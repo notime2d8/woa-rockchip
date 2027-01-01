@@ -33,6 +33,7 @@ static NTSTATUS AllocThreads(PPL330DMA_CONTEXT pDevice) {
 	for (UINT8 i = 0; i < chans; i++) {
 		PPL330DMA_THREAD Thread = &pDevice->Channels[i];
 		Thread->Id = i;
+		Thread->Peripheral = i;
 		Thread->Device = pDevice;
 		Thread->ev = i;
 		ResetThread(Thread);
@@ -80,33 +81,91 @@ NTSTATUS AllocResources(PPL330DMA_CONTEXT pDevice) {
 	return STATUS_SUCCESS;
 }
 
+/* Every channel stopped, every event masked and cleared. FALSE when one of
+ * the channels would not stop. */
+BOOLEAN StopAllThreads(PPL330DMA_CONTEXT pDevice) {
+	BOOLEAN stopped = TRUE;
+	KIRQL irql;
+
+	if (!pDevice->Channels || !pDevice->MMIOAddress)
+		return TRUE;
+
+	for (UINT32 i = 0; i < pDevice->Config.NumChan; i++) {
+		_stop(&pDevice->Channels[i]);
+		if (pDevice->Channels[i].ReqRunning)
+			stopped = FALSE;
+	}
+
+	KeAcquireSpinLock(&pDevice->DmaLock, &irql);
+	write32(pDevice, INTEN, 0);
+	write32(pDevice, INTCLR, 0xFFFFFFFF);
+	KeReleaseSpinLock(&pDevice->DmaLock, irql);
+	return stopped;
+}
+
 void FreeResources(PPL330DMA_CONTEXT pDevice) {
+	BOOLEAN stopped = StopAllThreads(pDevice);
+
 	if (pDevice->Channels) {
-		//TODO: Release Channel Threads
-
-		for (UINT32 i = 0; i < pDevice->Config.NumChan; i++) {
-			_stop(pDevice->Channels);
-		}
-
 		//Free Channel Memory
 		ExFreePoolWithTag(pDevice->Channels, PL330DMA_POOL_TAG);
+		// A second release must not free either block again.
+		pDevice->Channels = NULL;
+		pDevice->Manager = NULL;
 	}
 
 	//Free MCode
-	if (pDevice->MCodeCPU)
-		MmFreeContiguousMemory(pDevice->MCodeCPU);
+	if (pDevice->MCodeCPU) {
+		/* 4 KB lost are better than a channel that goes on in memory
+		 * somebody else has by now. */
+		if (stopped)
+			MmFreeContiguousMemory(pDevice->MCodeCPU);
+		pDevice->MCodeCPU = NULL;
+	}
 }
 
 PPL330DMA_THREAD GetHandle(PPL330DMA_CONTEXT pDevice, int Idx) {
-	if (!pDevice)
+	if (!pDevice || !pDevice->Channels)
 		return NULL;
 	for (UINT32 i = 0; i < pDevice->Config.NumChan; i++) {
+		/*
+		 * It did not stop when its last user gave it back. Ask again, or
+		 * the peripheral it belongs to has no DMA until the next restart
+		 * of Windows.
+		 */
+		if (i == (UINT32)Idx && pDevice->Channels[i].Stuck) {
+			_stop(&pDevice->Channels[i]);
+			if (!pDevice->Channels[i].ReqRunning) {
+				pDevice->Channels[i].Stuck = FALSE;
+				pDevice->Channels[i].Free = TRUE;
+			}
+		}
 		if (!pDevice->Channels[i].Free) {
 			continue;
 		}
 		if (i == (UINT32)Idx || Idx == -1) {
 			Pl330DmaPrint(DEBUG_LEVEL_ERROR, DBG_IOCTL, "Setting Channel 0x%llx to be used\n", &pDevice->Channels[i]);
 			pDevice->Channels[i].Free = FALSE;
+			pDevice->Channels[i].Peripheral = (UINT8)i;
+			return &pDevice->Channels[i];
+		}
+	}
+
+	//
+	// A peripheral request with no channel of its own number (the DMAC has
+	// fewer channels than request lines; RK3576 spdif_tx3 is request 29 of
+	// DMAC2, which has 8 channels): any free channel can serve it. Taken
+	// from the top, away from the low channels the requests below the
+	// channel count are tied to.
+	//
+	if (Idx >= (int)pDevice->Config.NumChan && Idx < 32 &&
+		(pDevice->Config.NumPeripherals == 0 || Idx < (int)pDevice->Config.NumPeripherals)) {
+		for (UINT32 i = pDevice->Config.NumChan; i-- > 0;) {
+			if (!pDevice->Channels[i].Free) {
+				continue;
+			}
+			pDevice->Channels[i].Free = FALSE;
+			pDevice->Channels[i].Peripheral = (UINT8)Idx;
 			return &pDevice->Channels[i];
 		}
 	}
@@ -139,6 +198,7 @@ BOOLEAN FreeHandle(PPL330DMA_CONTEXT pDevice, PPL330DMA_THREAD Thread) {
 	if (!Thread)
 		return FALSE;
 	if (Thread->ReqRunning) {
+		Thread->Stuck = TRUE;
 		return FALSE;
 	}
 	Thread->Free = TRUE;
@@ -186,8 +246,8 @@ NTSTATUS UnregisterNotificationCallback(
 	BOOLEAN registered = FALSE;
 
 	for (int i = 0; i < MAX_NOTIF_EVENTS; i++) {
-		if (Thread->registeredCallbacks[i].InUse &&
-			Thread->registeredCallbacks[i].NotificationCallback != NotificationCallback &&
+		if (!Thread->registeredCallbacks[i].InUse ||
+			Thread->registeredCallbacks[i].NotificationCallback != NotificationCallback ||
 			Thread->registeredCallbacks[i].CallbackContext != CallbackContext)
 			continue;
 
