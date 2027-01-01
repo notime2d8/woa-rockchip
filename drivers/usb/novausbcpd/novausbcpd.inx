@@ -1,0 +1,70 @@
+;
+; novausbcpd.inf - the Indiedroid Nova's USB-C port: orientation, PD,
+; DisplayPort Alt Mode and hot-plug under Windows
+;
+; Windows on ARM64. Binds ACPI\RKCP302D (\_SB.PDC0), which the firmware
+; declares when the setup option "USB-C DisplayPort" is Enabled. Needs
+; rk3xgpio, and that firmware (it carries the FUSB302's register transfers).
+;
+; Copyright (c) 2026 Ga Hing Woo <gahing@gahingwoo.com>
+; Copyright (c) 2026 Notime2d8
+; SPDX-License-Identifier: GPL-2.0-only
+;
+
+[Version]
+Signature   = "$WINDOWS NT$"
+Class       = System
+ClassGuid   = {4d36e97d-e325-11ce-bfc1-08002be10318}
+Provider    = %ProviderName%
+DriverVer   = ; set by the build
+CatalogFile = novausbcpd.cat
+PnpLockdown = 1
+
+[DestinationDirs]
+DefaultDestDir = 13
+
+[SourceDisksNames]
+1 = %DiskName%,,,""
+
+[SourceDisksFiles]
+novausbcpd.sys = 1
+
+[Manufacturer]
+%ProviderName% = Standard,NTARM64.10.0...16299
+
+[Standard.NTARM64.10.0...16299]
+%NOVAPD.DeviceDesc% = NOVAPD_Inst,ACPI\RKCP302D
+
+[NOVAPD_Inst.NT]
+CopyFiles = NOVAPD_CopyFiles
+
+[NOVAPD_CopyFiles]
+novausbcpd.sys
+
+[NOVAPD_Inst.NT.Services]
+AddService = novausbcpd,0x00000002,NOVAPD_Service
+
+[NOVAPD_Service]
+DisplayName   = %NOVAPD.SvcDesc%
+ServiceType   = 1 ; SERVICE_KERNEL_DRIVER
+StartType     = 3 ; SERVICE_DEMAND_START
+ErrorControl  = 1 ; SERVICE_ERROR_NORMAL
+ServiceBinary = %13%\novausbcpd.sys
+AddReg        = NOVAPD_ServiceReg
+
+; Parameters\Level: 0 read once, 1 the port without the PHY, 2 everything.
+; Set only when it is not there yet (NOCLOBBER), so an update keeps it.
+[NOVAPD_ServiceReg]
+HKR,Parameters,Level,0x00010003,2
+
+[NOVAPD_Inst.NT.Wdf]
+KmdfService = novausbcpd, NOVAPD_wdfsect
+
+[NOVAPD_wdfsect]
+KmdfLibraryVersion = 1.31
+
+[Strings]
+ProviderName      = "Notime2d8"
+DiskName          = "Indiedroid Nova USB-C Port Installation Disk"
+NOVAPD.DeviceDesc = "Indiedroid Nova USB-C port (FUSB302)"
+NOVAPD.SvcDesc    = "Indiedroid Nova USB-C Port Driver"
