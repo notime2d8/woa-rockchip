@@ -2,46 +2,36 @@
 
 English | [简体中文](README.zh-CN.md)
 
-An SpbCx controller driver for the Rockchip SPI master (device-tree
-`rockchip,rk3576-spi` / `rockchip,rk3066-spi`). Same SpbCx shape as the
-[I²C driver](../../i2c/rk3xi2c); SPI adds full-duplex.
+SpbCx driver for the Rockchip SPI master (`rockchip,rk3066-spi`), built like
+the [I2C driver](../../i2c/rk3xi2c). The transfer code follows Linux
+`spi-rockchip.c`.
 
-## ACPI
+| SoC | Device | Controllers |
+| --- | --- | --- |
+| RK3576 | `ACPI\RKCP3003` | SPI0 to SPI4, from 0x2ACF0000 |
+| RK3588 | `ACPI\RKCP3007` | SPI0 to SPI3, from 0xFEB00000; SPI4 at 0xFECB0000 |
 
-RK3576 exposes SPI0..SPI4 (0x2ACF0000, 0x2AD00000, 0x2AD10000, 0x2AD20000,
-0x2AD30000; GIC SPI 116 to 120, GSIV 148 to 152). The INF binds
-**`ACPI\RKCP3003`**, which edk2-rk3576's `Spi.asl` gives the controllers,
-with a `_CID` that keeps Linux's PRP0001 match. SFC0 is the SPI-NOR flash
-controller and is left to UEFI; this driver does not handle it.
+On the RK3588, `RKCP3003` is the I2S controller, so a package must bind only
+its own SoC's ID. The INF here has the RK3576 one; `build.py nova` changes it.
+The driver refuses addresses it does not know ([spi_soc.h](spi_soc.h)). The
+flash controller (SFC) is left to UEFI.
 
-## Design (v1)
+Reads, writes, sequences and full duplex (`IOCTL_SPB_FULL_DUPLEX`) work. A
+sequence is one transfer with chip select held. Transfers of 40 us or more use
+the interrupt, shorter ones are polled.
 
-- **Unified full-duplex (TR) engine** in [hw.c](hw.c): every transfer clocks N
-  frames, sending TX and receiving RX simultaneously. Read clocks zeros and
-  keeps RX; Write sends TX and drops RX; full-duplex does both. Verified against Linux
-  `drivers/spi/spi-rockchip.c`.
-- **Polled**, with the TX/RX gap bounded to the FIFO depth to avoid RX overflow.
-- **CS via SER**, asserted for the whole transfer.
-- **Sequences are coalesced** into one CS-held full-duplex transaction (write
-  segments → TX bytes, read segments → clock zeros and capture RX), which is how
-  write-then-read SPI devices expect chip-select to behave.
-- **Full-duplex** `IOCTL_SPB_FULL_DUPLEX` is handled in `EvtSpbControllerIoOther`.
+## Limits
 
-## Files
+- 8-bit frames only.
+- No DMA.
+- The input clock is assumed to be 200 MHz.
 
-| File | Purpose |
-|------|---------|
-| [hw.c](hw.c) | rockchip SPI engine (verified) + BAUDR calc |
-| [spb.c](spb.c) | SpbCx callbacks: connect (parse SpiSerialBus), read/write/sequence/full-duplex |
-| [driver.c](driver.c) | DriverEntry, SpbCx init, MMIO map |
-| [rk3xspi_regs.h](rk3xspi_regs.h) | register map + bits |
+On the RG Vita Pro it serves the gamepad.
 
-## Status / limitations
+## Build
 
-- **8-bit frames only** (DataBitLength must be 8); other widths rejected.
-- Input clock assumed `RK3XSPI_INPUT_CLK_HZ` (200 MHz, from `_DSD`, biased so
-  the bus never overclocks); read from `_DSD` once exported discretely.
-- Polled; no DMA. Fine for typical SPI peripheral traffic.
-- The driver starts on the CM5-IO and the TaishanPi 3M. The SPI engine is
-  kernel-verified; SpbCx struct/field names come from the WDK headers
-  (`SPBCx.h`, `reshub.h`) and are checked at compile time.
+```sh
+tools/driver-build/build.py vita rk3xspi     # or nova
+```
+
+Or run `build.cmd` from a WDK prompt.
