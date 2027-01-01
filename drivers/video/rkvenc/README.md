@@ -9,8 +9,8 @@ Experimental. To use it from Windows programs:
 
 ## Use it from the CI artifact
 
-1. In firmware setup, turn on "Video encoder (experimental)". It is off by
-   default and exists on the TaishanPi 4M only.
+1. In firmware setup, turn on "Video encoder (experimental)". It is on by
+   default on the Indiedroid Nova, off on the TaishanPi 4M and ODROID-M2.
 2. Unpack the CI artifact `rkvenc-signed-arm64` on the board. In an
    administrator prompt in that folder (test signing must be on):
 

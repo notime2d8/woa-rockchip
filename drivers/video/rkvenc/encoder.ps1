@@ -1,6 +1,8 @@
 # encoder.ps1 - lets Windows programs use the RK3588's video encoder, and
-# takes that back. Experimental and off until you turn it on here. Run as
+# takes that back. Experimental and off until you turn it on here; the image
+# for the Indiedroid Nova turns it on at the first sign-in. Run as
 # administrator, with rkvencmft.dll and rkvencmft-tool.exe next to it.
+# With the driver package (rkvenc.inf) next to it too, -On installs that first.
 #
 #   encoder.ps1             what is installed and on. Changes nothing
 #   encoder.ps1 -On         open rkvenc to every desktop program and register
@@ -65,6 +67,12 @@ if (-not (Test-Path -LiteralPath $tool)) { Stop-Here "$tool is missing." 3 }
 
 $dev = Get-Encoder
 if ($On) {
+    $inf = Join-Path $here 'rkvenc.inf'
+    if ($dev -and -not $NoDevice -and (Test-Path -LiteralPath $inf)) {
+        & $pnputil /add-driver $inf /install | ForEach-Object { Write-Host "  $_" }
+        if ($LASTEXITCODE -notin 0, 259, 3010) { Stop-Here "The driver was not installed (pnputil exit $LASTEXITCODE)." }
+        for ($n = 0; $n -lt 10 -and $dev.Status -ne 'OK'; $n++) { Start-Sleep -Seconds 1; $dev = Get-Encoder }
+    }
     if (-not $NoDevice) {
         if (-not $dev) { Stop-Here 'No encoder: turn on "Video encoder (experimental)" in the firmware setup, start Windows and run this again.' 3 }
         $svc = "$((Get-PnpDeviceProperty -InstanceId $dev.InstanceId -KeyName DEVPKEY_Device_Service).Data)"
