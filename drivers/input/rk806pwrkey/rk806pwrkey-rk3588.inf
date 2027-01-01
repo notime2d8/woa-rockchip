@@ -1,0 +1,77 @@
+;
+; rk806pwrkey-rk3588.inf - the RK806's power key as the Windows power button, on RK3588 boards
+;
+; Target: Windows on ARM64. Binds ACPI\RKCP806C (edk2-rk3588 PowerKey.asl), which
+; the firmware publishes only when its TF-A can read the key. The driver is
+; driver.c built with PK_SMC: it reaches the RK806 through TF-A, not over a bus.
+; vhf.sys, the in-box Virtual HID Framework, is its lower filter.
+;
+; Copyright (c) 2026 Ga Hing Woo <gahing@gahingwoo.com>
+; SPDX-License-Identifier: GPL-2.0-only
+;
+
+[Version]
+Signature   = "$WINDOWS NT$"
+Class       = HIDClass
+ClassGuid   = {745a17a0-74d3-11d0-b6fe-00a0c90f57da}
+Provider    = %ProviderName%
+DriverVer = 12/26/2026,1.0.0.17
+CatalogFile = rk806pwrkey.cat
+PnpLockdown = 1
+
+[DestinationDirs]
+DefaultDestDir = 13
+
+[SourceDisksNames]
+1 = %DiskName%,,,""
+
+[SourceDisksFiles]
+rk806pwrkey.sys = 1
+
+[Manufacturer]
+%ProviderName% = Standard,NTARM64.10.0...16299
+
+[Standard.NTARM64.10.0...16299]
+%PWRK.DeviceDesc% = PWRK_Inst,ACPI\RKCP806C
+
+[PWRK_Inst.NT]
+CopyFiles = PWRK_CopyFiles
+
+[PWRK_CopyFiles]
+rk806pwrkey.sys
+
+[PWRK_Inst.NT.HW]
+AddReg = PWRK_Inst.NT.HW.AddReg
+
+[PWRK_Inst.NT.HW.AddReg]
+; vhf.sys under this driver, as the VHF documentation requires.
+HKR,,"LowerFilters",0x00010000,"vhf"
+; The driver's own interface is for SYSTEM and Administrators only
+; (FILE_DEVICE_SECURE_OPEN, 0x100).
+HKR,,Security,,"D:P(A;;GA;;;SY)(A;;GA;;;BA)"
+HKR,,DeviceCharacteristics,0x10001,0x100
+; 0: a press is the power button when the key goes down. A long hold is the
+; PMIC's own: it cuts the power.
+HKR,,"LongPressMs",0x00010003,0
+
+[PWRK_Inst.NT.Services]
+AddService = rk806pwrkey,0x00000002,PWRK_Service
+
+[PWRK_Service]
+DisplayName   = %PWRK.SvcDesc%
+ServiceType   = 1 ; SERVICE_KERNEL_DRIVER
+StartType     = 3 ; SERVICE_DEMAND_START
+ErrorControl  = 1 ; SERVICE_ERROR_NORMAL
+ServiceBinary = %13%\rk806pwrkey.sys
+
+[PWRK_Inst.NT.Wdf]
+KmdfService = rk806pwrkey, PWRK_wdfsect
+
+[PWRK_wdfsect]
+KmdfLibraryVersion = 1.33
+
+[Strings]
+ProviderName       = "woa-rk3576"
+DiskName           = "RK806 Power Key Installation Disk"
+PWRK.DeviceDesc    = "Power button (Rockchip RK806)"
+PWRK.SvcDesc       = "Rockchip RK806 Power Key Driver"
