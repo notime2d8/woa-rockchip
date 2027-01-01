@@ -1,0 +1,1 @@
+DXVK 3.2.1 as ARM64EC with the RG Vita Pro fixes, built from dxvk 8b98d8e4 (branch vita-arm64ec: vita-push-desc 21507ecb plus DXVK_NO_HOTPATCH) with clang-cl (dxvk-src-build/cross-arm64ec-clangcl.ini), no asserts (December 22, 2026); put beside an x64 game's exe by VitaControl 1.0.54+ (Direct3D 11 through DXVK). DXVK is under the zlib licence.
