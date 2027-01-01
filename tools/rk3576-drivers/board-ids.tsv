@@ -57,7 +57,8 @@ tspi1m                      ACPI\RKCP3001             19041-  rk3xi2c
 tspi1m                      ACPI\ARMH0330             19041-  pl330dma
 tspi1m                      ACPI\RKCP6543             19041-  dwc_eqos,dwc_eqos10
 tspi1m                      ACPI\RKCP6ADC             19041-  rk3xsaradc
-tspi1m                      ACPI\RKCP809B             19041-  rk806pwrkey
+# Not in this tree: its rk806pwrkey is the RG Vita Pro's and has no RK809 part (upstream eadda13).
+# tspi1m                      ACPI\RKCP809B             19041-  rk806pwrkey
 tspi1m                      ACPI\RKCP0809             19041-  rk3576-null
 tspi1m                      ACPI\HISI0031             19041-  rk3576-null
 tspi1m                      ACPI\RKCP1ED0             19041-  rkled
