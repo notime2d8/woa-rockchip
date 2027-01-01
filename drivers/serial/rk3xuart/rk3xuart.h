@@ -18,9 +18,9 @@
 #define RKU_POOL_TAG    'tUkR'
 
 #define RKU_LOG(fmt, ...) \
-    DbgPrintEx(DPFLTR_IHVDRIVER_ID, DPFLTR_INFO_LEVEL, "rk3xuart: " fmt "\n", __VA_ARGS__)
+    DbgPrintEx(DPFLTR_IHVDRIVER_ID, DPFLTR_INFO_LEVEL, "rk3xuart: " fmt "\n", ##__VA_ARGS__)
 #define RKU_ERR(fmt, ...) \
-    DbgPrintEx(DPFLTR_IHVDRIVER_ID, DPFLTR_ERROR_LEVEL, "rk3xuart: " fmt "\n", __VA_ARGS__)
+    DbgPrintEx(DPFLTR_IHVDRIVER_ID, DPFLTR_ERROR_LEVEL, "rk3xuart: " fmt "\n", ##__VA_ARGS__)
 
 /* ------------------------------------------------------------ DW APB UART
  *
@@ -154,6 +154,7 @@ struct _RKU_DEVICE {
      * Everything below is shared with the ISR and is touched only with the
      * interrupt lock held (WdfInterruptAcquireLock or inside the ISR).
      */
+    BOOLEAN             FileOpen;       /* a handle is open: receive interrupts on */
     UCHAR               Ier;
     UCHAR               RxRing[RKU_RX_RING_SIZE];
     ULONG               RxHead;         /* ISR writes */

@@ -27,9 +27,9 @@
  * 24 MHz) only when its "40-pin UART" setup option is on; the ACPI device
  * exists only then. "clock-frequency" in _DSD says the rate.
  *
- * UART0 is the firmware console and the kernel debugger's port on every
- * RK3576 board here (SPCR/DBG2): if a table ever points this driver at it,
- * the driver refuses to start.
+ * The firmware console and the kernel debugger's port is UART0 on every
+ * RK3576 board here and UART2 on the RK3588 (SPCR/DBG2): if a table ever
+ * points this driver at it, the driver refuses to start.
  *
  * Copyright (c) 2026 Ga Hing Woo <gahing@gahingwoo.com>
  * SPDX-License-Identifier: GPL-2.0-only
@@ -46,7 +46,21 @@ static EVT_WDF_DEVICE_D0_EXIT RkuEvtD0Exit;
 
 static volatile LONG g_DeviceCount = -1;
 
-/* RK3576 UART register bases, from rk3576.dtsi. */
+/* UART register bases, from rk3576.dtsi and rk3588-base.dtsi. */
+#define RKU_RK3576_CONSOLE  0x2ad40000
+#define RKU_RK3588_CONSOLE  0xfeb50000
+static const ULONG g_UartBase3588[] = {
+    0xfd890000, /* UART0 */
+    0xfeb40000, /* UART1 */
+    0xfeb50000, /* UART2: firmware console */
+    0xfeb60000, /* UART3 */
+    0xfeb70000, /* UART4 */
+    0xfeb80000, /* UART5 */
+    0xfeb90000, /* UART6 */
+    0xfeba0000, /* UART7 */
+    0xfebb0000, /* UART8 */
+    0xfebc0000, /* UART9 */
+};
 static const ULONG g_UartBase[] = {
     0x2ad40000, /* UART0: firmware console */
     0x27310000, /* UART1 */
@@ -421,9 +435,15 @@ RkuEvtPrepareHardware(WDFDEVICE Device, WDFCMRESLIST ResourcesRaw, WDFCMRESLIST 
             dev->UartIndex = i;
         }
     }
-    if (dev->UartIndex == 0) {
-        RKU_ERR("refusing UART0 at %I64x: it is the firmware console and the debugger's port",
-                dev->RegsPhys.QuadPart);
+    for (i = 0; i < ARRAYSIZE(g_UartBase3588); i++) {
+        if (dev->RegsPhys.QuadPart == g_UartBase3588[i]) {
+            dev->UartIndex = i;
+        }
+    }
+    if (dev->RegsPhys.QuadPart == RKU_RK3576_CONSOLE ||
+        dev->RegsPhys.QuadPart == RKU_RK3588_CONSOLE) {
+        RKU_ERR("refusing UART%lu at %I64x: it is the firmware console and the debugger's port",
+                dev->UartIndex, dev->RegsPhys.QuadPart);
         return STATUS_DEVICE_CONFIGURATION_ERROR;
     }
 

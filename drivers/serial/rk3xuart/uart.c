@@ -290,7 +290,8 @@ RkuPurgeFifos(_In_ PRKU_DEVICE Dev, _In_ BOOLEAN Rx, _In_ BOOLEAN Tx)
 
 /*
  * D0Entry: reset the block and program the line as it was last set. The
- * interrupts stay off until a handle is opened (RkuEvtFileOpen).
+ * interrupts stay off until a handle is opened (RkuEvtFileOpen), or come
+ * back on for a handle that stayed open while the device was off.
  */
 VOID
 RkuHwInit(_In_ PRKU_DEVICE Dev)
@@ -327,6 +328,13 @@ RkuHwInit(_In_ PRKU_DEVICE Dev)
 
     Dev->RxHead = Dev->RxTail = 0;
     Dev->Ier = 0;
+    if (Dev->FileOpen) {
+        Dev->Ier = IER_ERBFI | IER_ELSI;
+        if (Dev->TxArmed) {
+            Dev->Ier |= IER_ETBEI;  /* the FIFO is empty: raises "ready" at once */
+        }
+        RkuWrite(Dev, UART_IER, Dev->Ier);
+    }
 
     WdfInterruptReleaseLock(Dev->Interrupt);
 
@@ -347,8 +355,11 @@ RkuHwQuiesce(_In_ PRKU_DEVICE Dev)
     RkuWrite(Dev, UART_SRR, SRR_RFR | SRR_XFR);
     (VOID)RkuRead(Dev, UART_LSR);
     (VOID)RkuRead(Dev, UART_USR);
-    Dev->RxArmed = Dev->TxArmed = FALSE;
-    Dev->RxReadyPending = Dev->TxReadyPending = FALSE;
+    /*
+     * The ready notifications stay armed: SerCx2 still waits for them, and a
+     * cancel that finds none tells it that one is on its way. The next byte
+     * after D0Entry gives the receive one.
+     */
     Dev->DrainArmed = FALSE;
     WdfInterruptReleaseLock(Dev->Interrupt);
 }
@@ -376,8 +387,19 @@ RkuEvtIsr(WDFINTERRUPT Interrupt, ULONG MessageId)
         switch (iir) {
         case IIR_RLS:
         case IIR_RDA:
-        case IIR_TIMEOUT:
             (VOID)RkuDrainRxLocked(dev);
+            break;
+
+        case IIR_TIMEOUT:
+            /*
+             * The DesignWare UART can say "character timeout" with nothing
+             * in the FIFO (it was emptied or reset in between). Only a read
+             * of RBR ends that; without it the interrupt never goes away.
+             */
+            if (RkuDrainRxLocked(dev) == 0 &&
+                (RkuRead(dev, UART_LSR) & LSR_DR) == 0) {
+                (VOID)RkuRead(dev, UART_RBR);
+            }
             break;
 
         case IIR_THRE:
@@ -469,6 +491,10 @@ RkuEvtRxReadBuffer(SERCX2PIORECEIVE PioReceive, PUCHAR Buffer, ULONG Length)
     while (n < Length && dev->RxTail != dev->RxHead) {
         Buffer[n++] = dev->RxRing[dev->RxTail];
         dev->RxTail = (dev->RxTail + 1) & (RKU_RX_RING_SIZE - 1);
+    }
+    /* what was drained here raises no interrupt: the DPC has to report it */
+    if ((dev->WaitEvents & dev->WaitMask) != 0) {
+        WdfInterruptQueueDpcForIsr(dev->Interrupt);
     }
     WdfInterruptReleaseLock(dev->Interrupt);
     return n;

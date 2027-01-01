@@ -370,6 +370,7 @@ RkuEvtFileOpen(WDFDEVICE Device)
     dev->CommErrors = 0;
     dev->WaitMask = 0;
     dev->WaitEvents = 0;
+    dev->FileOpen = TRUE;
     dev->Ier = IER_ERBFI | IER_ELSI;
     RkuWrite(dev, UART_IER, dev->Ier);
     WdfInterruptReleaseLock(dev->Interrupt);
@@ -384,6 +385,7 @@ RkuEvtFileClose(WDFDEVICE Device)
     PRKU_DEVICE dev = RkuGetDevice(Device);
 
     WdfInterruptAcquireLock(dev->Interrupt);
+    dev->FileOpen = FALSE;
     dev->Ier = 0;
     RkuWrite(dev, UART_IER, 0);
     dev->WaitMask = 0;
