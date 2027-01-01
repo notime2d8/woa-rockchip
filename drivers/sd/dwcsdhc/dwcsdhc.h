@@ -76,6 +76,8 @@ Environment:
 
 #define DWCMSHC_HOST_CTRL3              0x508
 #define DWCMSHC_EMMC_CONTROL            0x52c
+#define DWCMSHC_EMMC_ATCTRL             0x540
+#define DWCMSHC_EMMC_AT_STAT            0x544   // tuning status
 
 
 //
@@ -131,6 +133,53 @@ Environment:
 #define DWCMSHC_EMMC_DLL_STRBIN_DELAY_NUM_SEL        (1 << 26)
 #define DWCMSHC_EMMC_DLL_STRBIN_DELAY_NUM_SHIFT      16
 #define DWCMSHC_EMMC_DLL_STRBIN_DELAY_NUM_DEFAULT    0x10
+
+//
+// HS200 values, from mainline sdhci-of-dwcmshc.c dwcmshc_rk3568_set_clock()
+// as it runs for the RK3588 (revision 1)
+//
+#define DWCMSHC_HOST_CTRL3_CMD_CONFLICT              (1 << 0)
+#define DWCMSHC_HOST_CTRL3_NO_CLK_GATE               (1 << 4)
+#define DWCMSHC_DLL_CTRL_RESET                       (1 << 1)
+#define DWCMSHC_DLL_CTRL_START                       ((0x5 << 16) | (0x2 << 8) | (1 << 0))
+#define DWCMSHC_DLL_STATUS0_LOCKED                   (1 << 8)
+#define DWCMSHC_DLL_STATUS0_TIMEOUT                  (1 << 9)
+#define DWCMSHC_ATCTRL_TUNING                        ((0x1 << 16) | (0x3 << 17) | (0x3 << 19))
+#define DWCMSHC_DLL_DLYENA                           (1 << 27)
+#define DWCMSHC_DLL_TAPNUM_FROM_SW                   (1 << 24)
+#define DWCMSHC_DLL_TXCLK_NO_INVERTER                (1 << 29)
+#define DWCMSHC_DLL_TXCLK_TAPNUM                     0x10
+#define DWCMSHC_DLL_STRBIN_TAPNUM                    0x4
+
+//
+// HS400 with enhanced strobe, from the same function: the transmit clock at
+// 90 degrees, and the command output on the inverted clock
+//
+#define DWCMSHC_ENHANCED_STROBE                      (1 << 8)
+#define DWCMSHC_DLL_TXCLK_TAPNUM_HS400               0x9
+#define DWCMSHC_DLL_CMDOUT_HS400                     ((1 << 29) | (1 << 28) | \
+                                                      DWCMSHC_DLL_DLYENA | \
+                                                      DWCMSHC_DLL_TAPNUM_FROM_SW | 0x8)
+
+//
+// The RK3576 has other taps for HS400, and the locked value of the DLL
+// (twice the low byte of STATUS0) in every delay line. The values above work
+// on the TaishanPi 3M too, but have little margin on other RK3576 boards.
+// Armbian's Linux runs the TaishanPi 3M with these.
+//
+#define DWCMSHC_DLL_TAP_VALUE_SEL                    (1 << 25)
+#define DWCMSHC_DLL_TAP_VALUE(Status0)               ((((Status0) & 0x7F) << 1) << 8)
+#define DWCMSHC_DLL_TXCLK_TAPNUM_HS400_RK3576        0x7
+#define DWCMSHC_DLL_CMDOUT_HS400_RK3576              ((1 << 30) | (1 << 28) | \
+                                                      DWCMSHC_DLL_DLYENA | \
+                                                      DWCMSHC_DLL_TAPNUM_FROM_SW | 0x7)
+#define DWCMSHC_DLL_STRBIN_TAPNUM_HS400_RK3576       0x5
+
+// Below this the delay lines are off and the mode is not HS200.
+#define SDHC_HS200_MIN_KHZ                           100000
+
+// The controller's ACPI integer that turns HS200 on, EHS2
+#define ACPI_METHOD_ULONG_EHS2                       ULONG('2SHE')
 
 //
 // Bits defined in SDHC_TRANSFER_MODE
@@ -213,6 +262,7 @@ Environment:
 #define SDHC_HC2_SDR104                 0x0003
 #define SDHC_HC2_DDR50                  0x0004
 #define SDHC_HC2_HS200                  0x0005
+#define SDHC_HC2_DWC_HS400              0x0007
 
 #define SDHC_HC2_UHS_MODES              (SDHC_HC2_SDR12 |   \
                                          SDHC_HC2_SDR25 |   \
@@ -1444,6 +1494,26 @@ typedef struct _SDHC_EXTENSION {
 
     const struct _RK_EMMC_SOC *RkEmmc;
 
+    //
+    // HS200. Allowed: the firmware's setup option is on and the capability
+    // was reported. Requested: the card has been switched to HS200 timing.
+    // Active: the controller runs in HS200. Error: a request failed while it
+    // did, so the next command or data reset goes back to 52 MHz.
+    // Rca is the selected card's address, from CMD7.
+    // Hs400Card: the card itself has been switched on from HS200 to HS400
+    // with enhanced strobe, so that is what the controller has to be set to
+    // whenever Active is.
+    //
+
+    BOOLEAN Hs200Allowed;
+    BOOLEAN Hs200Requested;
+    volatile BOOLEAN Hs200Active;
+    volatile BOOLEAN Hs200Error;
+    BOOLEAN Hs400Card;
+    USHORT Rca;
+    ULONG Hs200SavedHostCtrl3;
+    ULONG Hs200SavedAtCtrl;
+
 } SDHC_EXTENSION, *PSDHC_EXTENSION;
 
 //
@@ -1702,6 +1772,43 @@ _IRQL_requires_max_(PASSIVE_LEVEL)
 NTSTATUS
 SdhcExecuteTuning(
     _In_ PSDHC_EXTENSION SdhcExtension
+    );
+
+_IRQL_requires_max_(PASSIVE_LEVEL)
+NTSTATUS
+SdhcHs200Start(
+    _In_ PSDHC_EXTENSION SdhcExtension,
+    _In_ ULONG FrequencyKhz
+    );
+
+_IRQL_requires_max_(PASSIVE_LEVEL)
+NTSTATUS
+SdhcHs200Tune(
+    _In_ PSDHC_EXTENSION SdhcExtension
+    );
+
+VOID
+SdhcHs200Leave(
+    _In_ PSDHC_EXTENSION SdhcExtension
+    );
+
+_IRQL_requires_max_(PASSIVE_LEVEL)
+NTSTATUS
+SdhcHs400Enter(
+    _In_ PSDHC_EXTENSION SdhcExtension
+    );
+
+_IRQL_requires_max_(PASSIVE_LEVEL)
+BOOLEAN
+SdhcHs200Retune(
+    _In_ PSDHC_EXTENSION SdhcExtension
+    );
+
+_IRQL_requires_max_(PASSIVE_LEVEL)
+NTSTATUS
+SdhcHs200Fallback(
+    _In_ PSDHC_EXTENSION SdhcExtension,
+    _In_opt_z_ PCWSTR Reason
     );
 
 VOID

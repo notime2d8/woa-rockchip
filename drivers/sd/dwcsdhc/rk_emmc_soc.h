@@ -14,6 +14,11 @@
  *   CCLK_SRC_EMMC = CRU_CLKSEL_CON(89) at 0x27200464: mux [15:14] over
  *   gpll (1188 MHz), cpll (1000 MHz), xin24m; divider [13:8] + 1 (1..64).
  *   Mainline clk-rk3576.c; the rates are the ones U-Boot SPL and TF-A set.
+ *   HS200: 200 MHz is CPLL / 5, the value the firmware's Emmc.asl _DSM
+ *   writes. Mainline runs the RK3576 and the RK3588 through the same
+ *   dwcmshc_rk3568_set_clock() with the same revision (1), so the delay line
+ *   values are the RK3588's; what sdhci_dwcmshc_rk3576_pdata adds is only that
+ *   PD_NVM is never switched off, which nothing does under Windows.
  *
  * RK3566/RK3568 (edk2-rk356x Emmc.asl: RKCP6D40 on boards whose DSDT gives
  * the RK3566 HID, sdhci at 0xFE310000)
@@ -63,6 +68,8 @@ typedef struct _RK_EMMC_SOC {
     unsigned int SlowestMux;            /* when nothing is at or below the rate */
     unsigned int SlowestDiv;
     int NoUhs;                          /* offer SDR50, DDR50, SDR104 never */
+    int Hs200;                          /* HS200 may be offered, if it is asked for */
+    int FastDefault;                    /* and is, unasked, on a board of RkEmmcBoardMode */
 } RK_EMMC_SOC;
 
 static const RK_EMMC_SOC RkEmmcSocTable[] = {
@@ -71,7 +78,7 @@ static const RK_EMMC_SOC RkEmmcSocTable[] = {
         14, 2, 8, 6,
         3, { 1188000000u, 1000000000u, 24000000u },
         2, 64,
-        0
+        0, 1, 1
     },
     {
         /*
@@ -83,18 +90,69 @@ static const RK_EMMC_SOC RkEmmcSocTable[] = {
         12, 3, 0, 0,
         6, { 24000000u, 200000000u, 150000000u, 100000000u, 50000000u, 375000u },
         5, 1,
-        1
+        1, 0, 0
     },
     {
         "RKCP0D40", RkSocRk3588, 0xFE2E0000ULL, 0xFD7C0434ULL,
         14, 2, 8, 6,
         3, { 1188000000u, 1500000000u, 24000000u },
         2, 64,
-        0
+        0, 1, 1
     },
 };
 
 #define RK_EMMC_SOC_COUNT   (sizeof(RkEmmcSocTable) / sizeof(RkEmmcSocTable[0]))
+
+/*
+ * What a board's eMMC does without being asked. HS400: HS400 with enhanced
+ * strobe or 52 MHz. HS400OrHs200: the same, and HS200 when HS400 fails.
+ */
+typedef enum _RK_EMMC_BOARD_MODE {
+    RkEmmcBoardPlain,
+    RkEmmcBoardHs400,       /* TaishanPi 3M (RK3576) */
+    RkEmmcBoardHs400OrHs200 /* Indiedroid Nova (RK3588S) */
+} RK_EMMC_BOARD_MODE;
+
+/* Whether the zero-terminated Text has Part in it. */
+static __inline int
+RkEmmcHasText(const RK_SOC_WCHAR *Text, const char *Part)
+{
+    unsigned int i;
+
+    for (; *Text != 0; Text++) {
+        for (i = 0; Part[i] != 0 && Text[i] == (unsigned char)Part[i]; i++) {
+        }
+        if (Part[i] == 0) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+/* The mode for the firmware's product name, which may be 0. */
+static __inline RK_EMMC_BOARD_MODE
+RkEmmcBoardMode(const RK_SOC_WCHAR *Product)
+{
+    if (Product == 0) {
+        return RkEmmcBoardPlain;
+    }
+    if (RkEmmcHasText(Product, "TaishanPi 3M")) {
+        return RkEmmcBoardHs400;
+    }
+    if (RkEmmcHasText(Product, "Indiedroid Nova")) {
+        return RkEmmcBoardHs400OrHs200;
+    }
+    return RkEmmcBoardPlain;
+}
+
+/* Whether this controller on this board leaves 52 MHz unasked. */
+static __inline int
+RkEmmcFastByDefault(const RK_EMMC_SOC *S, RK_EMMC_BOARD_MODE Mode)
+{
+    return S->FastDefault &&
+        ((S->Soc == RkSocRk3576 && Mode == RkEmmcBoardHs400) ||
+         (S->Soc == RkSocRk3588 && Mode == RkEmmcBoardHs400OrHs200));
+}
 
 /*
  * The HIDs the table knows, for RkSocMatchHid. RKCP0D40 names the RK3576 and
@@ -157,6 +215,16 @@ RkEmmcClockSelect(const RK_EMMC_SOC *S, unsigned int Hz)
 
     mask = (((1u << S->MuxBits) - 1) << S->MuxShift) | ((divMax - 1) << S->DivShift);
     return (mask << 16) | (bestMux << S->MuxShift) | ((divider - 1) << S->DivShift);
+}
+
+/* The card clock a clock select register value stands for, in Hz. */
+static __inline unsigned int
+RkEmmcClockHz(const RK_EMMC_SOC *S, unsigned int Value)
+{
+    unsigned int mux = (Value >> S->MuxShift) & ((1u << S->MuxBits) - 1);
+    unsigned int div = ((Value >> S->DivShift) & ((1u << S->DivBits) - 1)) + 1;
+
+    return (mux < S->ParentCount) ? S->ParentHz[mux] / div : 0;
 }
 
 #endif /* RK_EMMC_SOC_H */
