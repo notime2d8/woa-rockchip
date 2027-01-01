@@ -1,0 +1,59 @@
+From: Nova port
+Subject: [PATCH] es8323: capture from LINPUT2, with microphone bias
+
+The Nova's headset microphone is on LINPUT2 (schematic sheet 35, and
+mainline's rk3588s-indiedroid-nova.dts); the driver selected LINPUT1, which
+is not connected. Also power the microphone bias generator, and take the ALC
+values the RG Vita Pro uses for a headset microphone (woa-rk3576
+es8388_sai.c): target -9 dBFS instead of -1.5, and a noise gate that holds
+the gain instead of muting.
+
+Against worproject Rockchip-Windows-Drivers e00e70d.
+---
+--- a/drivers/audio/codecs/es8323/es8323.c
++++ b/drivers/audio/codecs/es8323/es8323.c
+@@ -243,7 +243,10 @@
+ 	if (!NT_SUCCESS(status)) {
+ 		return status;
+ 	}
+-	status = es8323_reg_write(pDevice, 0x0A, 0x00);
++	// ADC Control 2: LINPUT2/RINPUT2. The Nova's headset microphone is on
++	// LINPUT2 and nothing is on input 1; RINPUT2 is grounded through 1 uF.
++	// ADC Control 4 below (0x4C) sends the left ADC on both channels.
++	status = es8323_reg_write(pDevice, 0x0A, 0x50);
+ 	if (!NT_SUCCESS(status)) {
+ 		return status;
+ 	}
+@@ -428,25 +431,27 @@
+ 	}
+ 
+ 
+-	status = es8323_reg_write(pDevice, ES8323_ADCPOWER, 0x09);
++	// ADC Power: all up, with the microphone bias generator (bit 3), which the
++	// old 0x09 left off. The headset's bias comes from the ADCVREF pin.
++	status = es8323_reg_write(pDevice, ES8323_ADCPOWER, 0x00);
+ 	if (!NT_SUCCESS(status)) {
+ 		return status;
+ 	}
+ 
+ 	//Set ALC Capture
+-	status = es8323_reg_write(pDevice, ES8323_ADCCONTROL10, 0xfa); //max / min pga
++	status = es8323_reg_write(pDevice, ES8323_ADCCONTROL10, 0xf8); //ALC on both channels, +35.5 dB max, -6.5 dB min
+ 	if (!NT_SUCCESS(status)) {
+ 		return status;
+ 	}
+-	status = es8323_reg_write(pDevice, ES8323_ADCCONTROL11, 0xf0); //target volume / hold time
++	status = es8323_reg_write(pDevice, ES8323_ADCCONTROL11, 0x50); //target -9 dBFS, no hold
+ 	if (!NT_SUCCESS(status)) {
+ 		return status;
+ 	}
+-	status = es8323_reg_write(pDevice, ES8323_ADCCONTROL12, 0x05); //decay / attack time
++	status = es8323_reg_write(pDevice, ES8323_ADCCONTROL12, 0x32); //decay / attack time
+ 	if (!NT_SUCCESS(status)) {
+ 		return status;
+ 	}
+-	status = es8323_reg_write(pDevice, ES8323_ADCCONTROL14, 0x4b); //threshold / ng switch
++	status = es8323_reg_write(pDevice, ES8323_ADCCONTROL14, 0x41); //below the threshold hold the gain, do not mute
+ 	if (!NT_SUCCESS(status)) {
+ 		return status;
+ 	}

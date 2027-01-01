@@ -1,0 +1,332 @@
+From: Nova port
+Subject: [PATCH] if_re: ring handling around a reset, and descriptor order
+
+On top of 0002 to 0004:
+- after a reset, give the chip only the receive buffers the driver holds, not
+  the ones the operating system has;
+- keep unsent packets at a link change, and report the returned ones;
+- leave the chip stopped while a queue is missing: its rings are freed;
+- disarm the notifications before the queue handles go away;
+- forget the last link reading at every start, also after sleep;
+- write the owner bit of a descriptor last (for a packet: the first
+  descriptor last), and read it first;
+- no checksum bits with large send: for IPv6 they overlap the segment size;
+- size the receive ring by the count that is used for it.
+---
+diff --git a/drivers/link.cpp b/drivers/link.cpp
+index 5fae93b..2a3a33b 100644
+--- a/drivers/link.cpp
++++ b/drivers/link.cpp
+@@ -29,16 +29,22 @@ static void RtlResetLink(_In_ RT_ADAPTER* adapter) {
+     // The reset clears the hardware address registers as well.
+     re_rar_set(sc, adapter->CurrentAddress.Address);
+ 
+-    if (adapter->isRTL8125)
+-        re_hw_start_unlock_8125(sc);
+-    else
+-        re_hw_start_unlock(sc);
++    // Without both queues there are no rings: leave the chip stopped, RtlFirstStart starts it.
++    if (adapter->RxQueues[0] != NULL && adapter->TxQueues[0] != NULL) {
++        if (adapter->isRTL8125)
++            re_hw_start_unlock_8125(sc);
++        else
++            re_hw_start_unlock(sc);
++    }
+ 
+     WdfInterruptReleaseLock(adapter->Interrupt->Handle);
+     WdfSpinLockRelease(adapter->Lock);
+ }
+ 
+ void RtlFirstStart(_In_ RT_ADAPTER* adapter) {
++    // The chip was reset or without power since the last link reading (also called from EvtDeviceD0Entry).
++    adapter->LinkStateValid = FALSE;
++
+     if (adapter->RxQueues[0] == NULL || adapter->TxQueues[0] == NULL) {
+         return;
+     }
+@@ -136,6 +142,10 @@ void RtlCheckLinkStatus(_In_ RT_ADAPTER* adapter) {
+ 
+         adapter->LinkState = current;
+         adapter->LinkStateValid = TRUE;
++
++        // The reset returned the packets the chip had, and no interrupt will say so.
++        if (InterlockedExchange(&adapter->Interrupt->TxNotifyArmed, false))
++            NetTxQueueNotifyMoreCompletedPacketsAvailable(adapter->TxQueues[0]);
+     }
+ 
+     NET_ADAPTER_LINK_STATE linkState;
+diff --git a/drivers/rxqueue.cpp b/drivers/rxqueue.cpp
+index bb28e76..519d5cb 100644
+--- a/drivers/rxqueue.cpp
++++ b/drivers/rxqueue.cpp
+@@ -211,9 +211,12 @@ RxIndicateReceives(
+         UINT32 RxDescIdx = GetRxIndexFromFragment(rx, fragmentIndex);
+         RxDesc const* rxd = &rx->RxdBase[RxDescIdx];
+ 
+-        if (0 != rxd->so0.OWN)
++        if (0 != (ReadULongNoFence((volatile ULONG const*)&rxd->ul[0]) & RL_RDESC_STAT_OWN))
+             break;
+ 
++        // Read the rest of the descriptor and the data only after the owner bit.
++        MemoryBarrier();
++
+         if (pr->BeginIndex == pr->EndIndex)
+             break;
+ 
+@@ -271,15 +274,22 @@ RtPostRxDescriptor(
+     _In_ BOOLEAN ringEnd
+ )
+ {
+-    RtlZeroMemory(desc, sizeof(*desc));
++    RxDesc next;
++
++    RtlZeroMemory(&next, sizeof(next));
+ 
+-    desc->so0.RxBuff = logicalAddress->LogicalAddress;
+-    desc->so0.OWN = 1;
++    next.so0.RxBuff = logicalAddress->LogicalAddress;
++    next.so0.OWN = 1;
+     if (ringEnd)
+-        desc->so0.EOR = 1;
+-    desc->so0.Frame_Length = RE_BUF_SIZE;
++        next.so0.EOR = 1;
++    next.so0.Frame_Length = RE_BUF_SIZE;
+ 
++    // The chip may read the descriptor as soon as it owns it: the owner bit goes last.
++    desc->ul[3] = next.ul[3];
++    desc->ul[2] = next.ul[2];
++    desc->ul[1] = next.ul[1];
+     MemoryBarrier();
++    WriteULongNoFence((volatile ULONG*)&desc->ul[0], next.ul[0]);
+ }
+ 
+ void
+@@ -290,17 +300,17 @@ RxSlideBuffers(
+     NET_RING* fr = NetRingCollectionGetFragmentRing(rx->Rings);
+ 
+     rx->DescStartIdx = fr->BeginIndex;
+-    
+-    UINT32 index = 0;
+-    do {
++    RtlZeroMemory(rx->RxdBase, rx->RxdSize);
++
++    // Only the buffers the driver has posted. The others belong to the operating system, which may
++    // already use them for something else; RxPostBuffers posts them when they come back.
++    for (UINT32 index = fr->BeginIndex; index != fr->NextIndex; index = NetRingIncrementIndex(fr, index)) {
+         UINT32 RxDescIdx = GetRxIndexFromFragment(rx, index);
+ 
+         RtPostRxDescriptor(&rx->RxdBase[RxDescIdx],
+             NetExtensionGetFragmentLogicalAddress(&rx->LogicalAddressExtension, index),
+             RxDescIdx == (rx->NumRxDesc - 1u));
+-
+-        index = NetRingIncrementIndex(fr, index);
+-    } while (index != 0);
++    }
+ 
+     MemoryBarrier();
+ }
+@@ -372,7 +382,6 @@ RtRxQueueInitialize(
+     rx->Rings = NetRxQueueGetRingCollection(rxQueue);
+ 
+     // allocate descriptors
+-    NET_RING* pr = NetRingCollectionGetPacketRing(rx->Rings);
+     NET_RING* fr = NetRingCollectionGetFragmentRing(rx->Rings);
+     rx->NumRxDesc = (USHORT)(fr->NumberOfElements > USHORT_MAX ? USHORT_MAX : fr->NumberOfElements);
+ 
+@@ -380,16 +389,15 @@ RtRxQueueInitialize(
+     GOTO_IF_NOT_NT_SUCCESS(Exit, status,
+         RtlULongMult(rx->NumRxDesc, sizeof(RxDesc), &rxSize));
+ 
+-    UINT32 const rxdSize = pr->NumberOfElements * sizeof(RxDesc);
+     GOTO_IF_NOT_NT_SUCCESS(Exit, status,
+         WdfCommonBufferCreate(
+             rx->Adapter->DmaEnabler,
+-            rxdSize,
++            rxSize,
+             WDF_NO_OBJECT_ATTRIBUTES,
+             &rx->RxdArray));
+ 
+     rx->RxdBase = static_cast<RxDesc*>(WdfCommonBufferGetAlignedVirtualAddress(rx->RxdArray));
+-    rx->RxdSize = rxdSize;
++    rx->RxdSize = rxSize;
+ 
+ Exit:
+     return status;
+@@ -448,6 +456,10 @@ EvtRxQueueStop(
+ {
+     RT_RXQUEUE* rx = RtGetRxQueueContext(rxQueue);
+ 
++    // Before the handle goes away: the DPC uses it as long as a notification is armed. This waits for
++    // the DPC, which can wait for the adapter lock, so the lock is not held here.
++    RtRxQueueSetInterrupt(rx, false);
++
+     WdfSpinLockAcquire(rx->Adapter->Lock);
+ 
+     size_t count = 0;
+@@ -467,11 +479,6 @@ EvtRxQueueStop(
+     rx->Adapter->RxQueues[rx->QueueId] = WDF_NO_HANDLE;
+ 
+     WdfSpinLockRelease(rx->Adapter->Lock);
+-
+-    // RtRxQueueSetInterrupt waits for the deferred procedure calls to finish,
+-    // and those can wait for the adapter lock, so it is called without the lock
+-    // held.
+-    RtRxQueueSetInterrupt(rx, false);
+ }
+ 
+ _Use_decl_annotations_
+@@ -547,8 +554,6 @@ EvtRxQueueCancel(
+         re_stop(&rx->Adapter->bsdData);
+     }
+ 
+-    WdfSpinLockRelease(rx->Adapter->Lock);
+-
+     // try (but not very hard) to grab anything that may have been
+     // indicated during rx disable. advance will continue to be called
+     // after cancel until all packets are returned to the framework.
+@@ -566,7 +571,11 @@ EvtRxQueueCancel(
+ 
+     NET_RING* fr = NetRingCollectionGetFragmentRing(rx->Rings);
+ 
++    // Nothing stays posted: a link change before the queue stops starts the chip again.
+     fr->BeginIndex = fr->EndIndex;
++    fr->NextIndex = fr->EndIndex;
++
++    WdfSpinLockRelease(rx->Adapter->Lock);
+ 
+     TraceExit();
+ }
+\ No newline at end of file
+diff --git a/drivers/txqueue.cpp b/drivers/txqueue.cpp
+index c838196..1c26b62 100644
+--- a/drivers/txqueue.cpp
++++ b/drivers/txqueue.cpp
+@@ -188,6 +188,8 @@ RtProgramOffloadDescriptor(
+ 
+     bool ieee8021qEnabled = tx->Ieee8021qExtension.Enabled;
+ 
++    // Every packet gets a tag, for VLAN 0 (priority only) if Windows asks for none. Untagged, some
++    // packets of a fast sender got lost on the way again and again, even with all offloads off.
+     if (ieee8021qEnabled)
+     {
+         opts2 |= RL_TDESC_VLANCTL_TAG;
+@@ -233,6 +235,10 @@ RtProgramOffloadDescriptor(
+             }
+ 
+             opts2 |= (mss << RL_TDESC_CMD_MSSVALV2_SHIFT);
++
++            // The chip fills in the checksums of the segments by itself. The checksum bits below would
++            // write the header offset of an IPv6 packet over the segment size.
++            return;
+         }
+     }
+ 
+@@ -345,11 +351,13 @@ RtPostTxDescriptor(
+ 
+     desc.so1.TxBuff = logicalAddress->LogicalAddress + fragment->Offset;
+     desc.so1.Frame_Length = (UINT16)fragment->ValidLength;
+-    desc.so1.OWN = 1; //NIC Owns descriptor
+     //TODO: VLAN
+ 
+     if (tcb->NumTxDesc == 0) {
+-        desc.so1.FS = 1; //First Segment
++        desc.so1.FS = 1; //First Segment. RtTransmitPackets hands it to the NIC, after the others
++    }
++    else {
++        desc.so1.OWN = 1; //NIC Owns descriptor
+     }
+ 
+     if (tcb->NumTxDesc + 1 == packet->FragmentCount)
+@@ -483,6 +491,12 @@ RtTransmitPackets(
+             fi.Iterator.Rings->Rings[NetRingTypeFragment]->NextIndex
+                 = NetFragmentIteratorGetIndex(&fi);
+ 
++            // The first descriptor goes last: the chip may still be sending, and must not find a
++            // packet of which the later descriptors are not written yet.
++            TxDesc* first = &tx->TxdBase[tcb->FirstTxDescIdx];
++            MemoryBarrier();
++            WriteULongNoFence((volatile ULONG*)&first->ul[0], first->ul[0] | RL_TDESC_CMD_OWN);
++
+             programmedPackets = true;
+         }
+         NetPacketIteratorAdvance(&pi);
+@@ -593,34 +607,16 @@ EvtTxQueueStop(
+ )
+ {
+     RT_TXQUEUE* tx = RtGetTxQueueContext(txQueue);
+-    BOOLEAN lastQueue = FALSE;
+ 
+-    WdfSpinLockAcquire(tx->Adapter->Lock);
++    // Before the handle goes away: the DPC uses it as long as a notification is armed. This waits for
++    // the DPC, which can wait for the adapter lock, so the lock is not held here.
++    RtTxQueueSetInterrupt(tx, false);
+ 
+-    size_t count = 0;
+-    for (size_t i = 0; i < ARRAYSIZE(tx->Adapter->TxQueues); i++)
+-    {
+-        if (tx->Adapter->TxQueues[i] != WDF_NO_HANDLE)
+-        {
+-            count++;
+-        }
+-    }
+-
+-    lastQueue = (1 == count) ? TRUE : FALSE;
++    WdfSpinLockAcquire(tx->Adapter->Lock);
+ 
+     tx->Adapter->TxQueues[tx->QueueId] = WDF_NO_HANDLE;
+ 
+     WdfSpinLockRelease(tx->Adapter->Lock);
+-
+-    if (lastQueue)
+-    {
+-        //tx->Adapter->CSRAddress->CmdReg &= ~CR_TE;
+-
+-        // RtTxQueueSetInterrupt waits for the deferred procedure calls to
+-        // finish, and those can wait for the adapter lock, so it is called
+-        // without the lock held.
+-        RtTxQueueSetInterrupt(tx, false);
+-    }
+ }
+ 
+ _Use_decl_annotations_
+@@ -657,7 +653,7 @@ Routine Description:
+ 
+     Put the transmit ring back to the state the chip expects after a reset: no
+     descriptor belongs to the hardware, the next descriptor to program is the
+-    first one, and every packet and fragment is back with the operating system.
++    first one, and every packet the chip had is back with the operating system.
+ 
+     The caller must have stopped the chip first. The descriptors are dropped
+     without waiting for the OWN bit, because the hardware will not clear it any
+@@ -681,12 +677,10 @@ RtResetTxRing(
+     RtlZeroMemory(tx->TxdBase, tx->TxSize);
+     tx->TxDescIndex = 0;
+ 
+-    // Return everything: the packets already handed to the hardware as well as
+-    // the ones that were queued but not posted yet.
+-    pr->BeginIndex = pr->EndIndex;
+-    pr->NextIndex = pr->EndIndex;
+-    fr->BeginIndex = fr->EndIndex;
+-    fr->NextIndex = fr->EndIndex;
++    // Return the packets already handed to the hardware. The ones that are queued
++    // but not posted yet are sent by the next EvtTxQueueAdvance.
++    pr->BeginIndex = pr->NextIndex;
++    fr->BeginIndex = fr->NextIndex;
+ 
+     // The chip reads its descriptors from this address, so write it back before
+     // the transmit path is enabled again. Skip when registers are inaccessible
+@@ -738,6 +732,14 @@ EvtTxQueueCancel(
+ 
+     RtResetTxRing(tx);
+ 
++    // The packets that were not posted yet go back as well.
++    NET_RING* pr = NetRingCollectionGetPacketRing(tx->Rings);
++    NET_RING* fr = NetRingCollectionGetFragmentRing(tx->Rings);
++    pr->NextIndex = pr->EndIndex;
++    pr->BeginIndex = pr->NextIndex;
++    fr->NextIndex = fr->EndIndex;
++    fr->BeginIndex = fr->NextIndex;
++
+     WdfSpinLockRelease(adapter->Lock);
+ 
+     TraceExit();

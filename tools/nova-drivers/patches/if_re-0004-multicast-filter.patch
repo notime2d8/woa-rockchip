@@ -1,0 +1,317 @@
+From: Meari <275577454+Meari-Prototype@users.noreply.github.com>
+Subject: [PATCH] if_re: multicast filter in the byte order of the chip
+
+The filter matched no address. Frames for other stations are now accepted in
+promiscuous mode only.
+
+Origin: github.com/Meari-Prototype/if_re-win, branch rock5t-fixes, commit 11ab805.
+---
+diff --git a/drivers/adapter.cpp b/drivers/adapter.cpp
+index 7f944ba..fcb857e 100644
+--- a/drivers/adapter.cpp
++++ b/drivers/adapter.cpp
+@@ -64,6 +64,13 @@ EvtSetReceiveFilter(
+     TraceEntryNetAdapter(netAdapter);
+     RT_ADAPTER* adapter = RtGetAdapterContext(netAdapter);
+ 
++    // The multicast list below is read by the link change path, which programs
++    // the receive filter from a deferred procedure call. The list and the
++    // programming of it are done under the adapter lock so that the call cannot
++    // read the list while it is being replaced, and so that the read and write
++    // of the receive configuration register cannot interleave.
++    WdfSpinLockAcquire(adapter->Lock);
++
+     adapter->PacketFilterFlags = NetReceiveFilterGetPacketFilter(Handle);
+ 
+     adapter->MCAddressCount = (UINT)NetReceiveFilterGetMulticastAddressCount(Handle);
+@@ -81,6 +88,9 @@ EvtSetReceiveFilter(
+     }
+ 
+     re_set_rx_packet_filter(&adapter->bsdData);
++
++    WdfSpinLockRelease(adapter->Lock);
++
+     TraceExit();
+ }
+ 
+diff --git a/drivers/adapter.h b/drivers/adapter.h
+index 7ea5ac8..dca48da 100644
+--- a/drivers/adapter.h
++++ b/drivers/adapter.h
+@@ -4,6 +4,7 @@
+ #include "if_rereg.h"
+ #include "bsdexport.h"
+ #include "linkstate.h"
++#include "mcasthash.h"
+ 
+ // multicast list size
+ #define RT_MAX_MCAST_LIST 32
+@@ -147,10 +148,9 @@ extern "C" {
+ #endif
+ 
+ void
+-GetMulticastBit(
+-    _In_ NET_ADAPTER_LINK_LAYER_ADDRESS const* address,
+-    _Out_ _Post_satisfies_(*byte < MAX_NIC_MULTICAST_REG) UCHAR* byte,
+-    _Out_ UCHAR* value
++RtMcastHashFromList(
++    _In_ RT_ADAPTER const* adapter,
++    _Out_ RT_MCAST_HASH* table
+ );
+ 
+ #ifdef __cplusplus
+diff --git a/drivers/if_re.c b/drivers/if_re.c
+index 8a8032a..cf8e5ab 100644
+--- a/drivers/if_re.c
++++ b/drivers/if_re.c
+@@ -9917,8 +9917,11 @@ static void re_set_rx_packet_filter(struct re_softc *sc)
+                 );
+         }
+         else {
+-            rxfilt |= ((flags & NetPacketFilterFlagAllMulticast) ? (RE_RXCFG_RX_ALLPHYS | RE_RXCFG_RX_MULTI) : 0);
+-            rxfilt |= ((flags & NetPacketFilterFlagMulticast) ? (RE_RXCFG_RX_ALLPHYS | RE_RXCFG_RX_MULTI) : 0);
++            /* RE_RXCFG_RX_ALLPHYS lets the chip accept every unicast address
++               and is set for promiscuous mode only, the same as the branch
++               below; the multicast flag alone opens the hash filter only. */
++            rxfilt |= ((flags & NetPacketFilterFlagAllMulticast) ? RE_RXCFG_RX_MULTI : 0);
++            rxfilt |= ((flags & NetPacketFilterFlagMulticast) ? RE_RXCFG_RX_MULTI : 0);
+             rxfilt |= ((flags & NetPacketFilterFlagBroadcast) ? RE_RXCFG_RX_BROAD : 0);
+             rxfilt |= ((flags & NetPacketFilterFlagDirected) ? RE_RXCFG_RX_INDIV : 0);
+         }
+@@ -9947,27 +9950,18 @@ static void re_set_rx_packet_filter(struct re_softc *sc)
+         CSR_WRITE_4(sc, RE_RXCFG, rxfilt);
+ 
+ #ifdef _WIN32
+-        typedef union {
+-            struct {
+-                uint32_t mask0;
+-                uint32_t mask4;
+-            };
+-            uint8_t bytes[32];
+-        } MarRegs;
+-
+-        MarRegs regs = { 0 };
++        /* The multicast list belongs to the adapter and is replaced by
++           EvtSetReceiveFilter, so every caller of this function holds the
++           adapter lock; the reset path already holds it. */
++        RT_MCAST_HASH table;
+ 
+         if (flags & (NetPacketFilterFlagPromiscuous | NetPacketFilterFlagAllMulticast)) {
+-            regs.mask0 = 0xffffffff;
+-            regs.mask4 = 0xffffffff;
++            RtMcastHashClear(&table);
++            table.Reg[0] = 0xffffffff;
++            table.Reg[1] = 0xffffffff;
+         }
+         else {
+-            for (UINT i = 0; i < sc->dev->MCAddressCount; i++) {
+-                UCHAR byte, bit;
+-                NET_ADAPTER_LINK_LAYER_ADDRESS address = sc->dev->MCList[i];
+-                GetMulticastBit(&sc->dev->MCList[i], &byte, &bit);
+-                regs.bytes[byte] |= bit;
+-            }
++            RtMcastHashFromList(sc->dev, &table);
+         }
+ 
+         u_int8_t  enable_cfg_reg_write = 0;
+@@ -9978,8 +9972,8 @@ static void re_set_rx_packet_filter(struct re_softc *sc)
+         if (enable_cfg_reg_write)
+             re_enable_cfg9346_write(sc);
+ 
+-        CSR_WRITE_4(sc, RE_MAR0, regs.mask0);
+-        CSR_WRITE_4(sc, RE_MAR4, regs.mask4);
++        CSR_WRITE_4(sc, RE_MAR0, table.Reg[0]);
++        CSR_WRITE_4(sc, RE_MAR4, table.Reg[1]);
+ 
+         if (enable_cfg_reg_write)
+             re_disable_cfg9346_write(sc);
+diff --git a/drivers/mcast.cpp b/drivers/mcast.cpp
+index a55be06..0635b61 100644
+--- a/drivers/mcast.cpp
++++ b/drivers/mcast.cpp
+@@ -1,54 +1,37 @@
+ #include "precomp.h"
+ #include "adapter.h"
+ 
+-ULONG
+-ComputeCrc(
+-    _In_reads_(length) UCHAR const* buffer,
+-    UINT length
+-)
+-{
+-    ULONG crc = 0xffffffff;
+-
+-    for (UINT i = 0; i < length; i++)
+-    {
+-        UCHAR curByte = buffer[i];
+-
+-        for (UINT j = 0; j < 8; j++)
+-        {
+-            ULONG carry = ((crc & 0x80000000) ? 1 : 0) ^ (curByte & 0x01);
+-            crc <<= 1;
+-            curByte >>= 1;
+-
+-            if (carry)
+-            {
+-                crc = (crc ^ 0x04c11db6) | carry;
+-            }
+-        }
+-    }
+-
+-    return crc;
+-}
+-
+ void
+-GetMulticastBit(
+-    _In_ NET_ADAPTER_LINK_LAYER_ADDRESS const* address,
+-    _Out_ _Post_satisfies_(*byte < MAX_NIC_MULTICAST_REG) UCHAR* byte,
+-    _Out_ UCHAR* value
++RtMcastHashFromList(
++    _In_ RT_ADAPTER const* adapter,
++    _Out_ RT_MCAST_HASH* table
+ )
+ /*++
+ 
+ Routine Description:
+ 
+-    For a given multicast address, returns the byte and bit in
+-    the card multicast registers that it hashes to. Calls
+-    ComputeCrc() to determine the CRC value.
++    Build the multicast hash table of the chip from the multicast addresses the
++    operating system asked for. The table is left in the byte order the chip
++    reads, so the caller can write the two registers with the two words as is.
++
++    The caller must hold adapter->Lock: the list is replaced by
++    EvtSetReceiveFilter and read from the link change path.
+ 
+ --*/
+ {
+-    ULONG crc = ComputeCrc(address->Address, address->Length);
++    RtMcastHashClear(table);
+ 
+-    // The bit number is now in the 6 most significant bits of CRC.
+-    UINT bitNumber = (UINT)((crc >> 26) & 0x3f);
+-    *byte = (UCHAR)(bitNumber / 8);
+-    *value = (UCHAR)((UCHAR)1 << (bitNumber % 8));
++    for (UINT i = 0; i < adapter->MCAddressCount; i++)
++    {
++        RtMcastHashAdd(table, adapter->MCList[i].Address, adapter->MCList[i].Length);
++    }
++
++    // PCIe chips read the two hash registers in the opposite byte order. The
++    // BSD version of re_setmulti swaps them the same way; without this the chip
++    // takes every bit from a byte that was never set and no multicast address
++    // matches.
++    if ((adapter->bsdData.re_if_flags & RL_FLAG_PCIE) != 0)
++    {
++        RtMcastHashApplyPcieOrder(table);
++    }
+ }
+\ No newline at end of file
+diff --git a/drivers/mcasthash.h b/drivers/mcasthash.h
+new file mode 100644
+index 0000000..ede42ec
+--- /dev/null
++++ b/drivers/mcasthash.h
+@@ -0,0 +1,101 @@
++/* Pure logic for the multicast hash table.
++   This file only does CRC and bit operations. It touches no register and needs
++   no system header, so it can be tested on a PC as an ordinary program. */
++#pragma once
++
++/* The hash table is two 32-bit registers: Reg[0] is MAR0, Reg[1] is MAR4. */
++typedef struct _RT_MCAST_HASH
++{
++    unsigned int Reg[2];
++} RT_MCAST_HASH;
++
++/* Swap the four bytes of a 32-bit word. PCIe chips read MAR in the opposite
++   byte order, so the table is converted with this before it is written. */
++static __inline unsigned int
++RtMcastSwapBytes(
++    unsigned int value
++)
++{
++    return ((value & 0x000000ffu) << 24) |
++           ((value & 0x0000ff00u) << 8) |
++           ((value & 0x00ff0000u) >> 8) |
++           ((value & 0xff000000u) >> 24);
++}
++
++/* 32-bit CRC of an address. Bit serial, with the same initial value and the
++   same polynomial as the chip. */
++static __inline unsigned int
++RtMcastCrc(
++    unsigned char const* address,
++    unsigned int length
++)
++{
++    unsigned int crc = 0xffffffff;
++    unsigned int i;
++
++    for (i = 0; i < length; i++) {
++        unsigned char curByte = address[i];
++        unsigned int j;
++
++        for (j = 0; j < 8; j++) {
++            unsigned int carry = ((crc & 0x80000000u) ? 1u : 0u) ^ (unsigned int)(curByte & 0x01u);
++
++            crc <<= 1;
++            curByte >>= 1;
++
++            if (carry) {
++                crc = (crc ^ 0x04c11db6u) | carry;
++            }
++        }
++    }
++
++    return crc;
++}
++
++/* Bit number of an address in the hash table: the top 6 bits of the CRC,
++   in the range 0 to 63. */
++static __inline unsigned int
++RtMcastBitNumber(
++    unsigned char const* address,
++    unsigned int length
++)
++{
++    return (RtMcastCrc(address, length) >> 26) & 0x3fu;
++}
++
++static __inline void
++RtMcastHashClear(
++    RT_MCAST_HASH* table
++)
++{
++    table->Reg[0] = 0;
++    table->Reg[1] = 0;
++}
++
++/* Add the bit of one address: bit 0 to 31 lands in MAR0, bit 32 to 63 in MAR4. */
++static __inline void
++RtMcastHashAdd(
++    RT_MCAST_HASH* table,
++    unsigned char const* address,
++    unsigned int length
++)
++{
++    unsigned int bit = RtMcastBitNumber(address, length);
++
++    table->Reg[bit >> 5] |= 1u << (bit & 31u);
++}
++
++/* Convert the table into the order a PCIe chip reads: bit 0 to 31 come from
++   MAR4 and bit 32 to 63 from MAR0, and the byte order of each word is reversed.
++   Without this step the hardware takes each bit from a byte the driver did not
++   set, so every programmed bit misses. */
++static __inline void
++RtMcastHashApplyPcieOrder(
++    RT_MCAST_HASH* table
++)
++{
++    unsigned int low = RtMcastSwapBytes(table->Reg[0]);
++
++    table->Reg[0] = RtMcastSwapBytes(table->Reg[1]);
++    table->Reg[1] = low;
++}

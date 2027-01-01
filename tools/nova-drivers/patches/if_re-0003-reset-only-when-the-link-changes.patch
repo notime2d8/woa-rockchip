@@ -1,0 +1,541 @@
+From: Meari <275577454+Meari-Prototype@users.noreply.github.com>
+Subject: [PATCH] if_re: reset the chip only when the link changes
+
+Not at every link interrupt, and with the rings of the driver and the chip
+starting from the same place afterwards.
+
+Origin: github.com/Meari-Prototype/if_re-win, branch rock5t-fixes, commit 90d056e.
+---
+diff --git a/drivers/adapter.cpp b/drivers/adapter.cpp
+index 16fef95..7f944ba 100644
+--- a/drivers/adapter.cpp
++++ b/drivers/adapter.cpp
+@@ -301,12 +301,16 @@ Exit:
+     return status;
+ }
+ 
++// Put both rings back to the state the chip starts from after a reset. The
++// hardware transmit and receive pointers go back to descriptor 0 on reset, so
++// the driver side has to do the same, otherwise the two sides walk the rings
++// from different positions and packets are never collected again.
+ void RtResetQueues(_In_ RT_ADAPTER* adapter) {
+     if (adapter->TxQueues[0]) {
+-        RtGetTxQueueContext(adapter->TxQueues[0])->TxDescIndex = 0;
++        RtResetTxRing(RtGetTxQueueContext(adapter->TxQueues[0]));
+     }
+ 
+     if (adapter->RxQueues[0]) {
+-        RxSlideBuffers(RtGetRxQueueContext(adapter->RxQueues[0]));
++        RtResetRxRing(RtGetRxQueueContext(adapter->RxQueues[0]));
+     }
+ }
+\ No newline at end of file
+diff --git a/drivers/adapter.h b/drivers/adapter.h
+index 5d67438..7ea5ac8 100644
+--- a/drivers/adapter.h
++++ b/drivers/adapter.h
+@@ -3,6 +3,7 @@
+ #include "bsd.h"
+ #include "if_rereg.h"
+ #include "bsdexport.h"
++#include "linkstate.h"
+ 
+ // multicast list size
+ #define RT_MAX_MCAST_LIST 32
+@@ -111,6 +112,11 @@ typedef struct _RT_ADAPTER
+ 
+     BOOLEAN EEEEnable;
+ 
++    // Last link state reported to NDIS. A link change interrupt that does not
++    // change these values must not reset the chip.
++    RT_LINK_SNAPSHOT LinkState;
++    BOOLEAN LinkStateValid;
++
+     struct re_softc bsdData;
+ } RT_ADAPTER, * PRT_ADAPTER;
+ 
+diff --git a/drivers/link.cpp b/drivers/link.cpp
+index 83294a5..5fae93b 100644
+--- a/drivers/link.cpp
++++ b/drivers/link.cpp
+@@ -6,22 +6,36 @@
+ 
+ #define MBit 1000000ULL
+ 
++// Reset the chip and put both rings back to the position the chip starts from.
++//
++// A reset clears the transmit and receive pointers inside the chip and drops
++// the ring addresses, so everything the driver knows about the rings has to be
++// rewritten here; otherwise the two sides walk the rings from different
++// positions and a packet that was handed to the chip is never collected again.
++//
++// The reset reprograms the rings, so it must not run between the two halves of
++// EvtTxQueueAdvance or EvtRxQueueAdvance, nor while a queue is starting or
++// stopping. Those paths take the adapter lock, and so does this one.
+ static void RtlResetLink(_In_ RT_ADAPTER* adapter) {
+     re_softc* sc = &adapter->bsdData;
+ 
++    WdfSpinLockAcquire(adapter->Lock);
+     WdfInterruptAcquireLock(adapter->Interrupt->Handle);
++
+     re_stop(sc);
+ 
+     RtResetQueues(adapter);
+ 
+-    // Init our MAC address
++    // The reset clears the hardware address registers as well.
+     re_rar_set(sc, adapter->CurrentAddress.Address);
+ 
+     if (adapter->isRTL8125)
+         re_hw_start_unlock_8125(sc);
+     else
+         re_hw_start_unlock(sc);
++
+     WdfInterruptReleaseLock(adapter->Interrupt->Handle);
++    WdfSpinLockRelease(adapter->Lock);
+ }
+ 
+ void RtlFirstStart(_In_ RT_ADAPTER* adapter) {
+@@ -66,22 +80,24 @@ void RtlCheckLinkStatus(_In_ RT_ADAPTER* adapter) {
+ 
+     re_softc* sc = &adapter->bsdData;
+ 
+-    if (re_link_ok(sc)) {
+-        RtlLinkUp(adapter);
+-
+-        // Check Autonegotiation
+-        BOOLEAN LinkAutoNeg = re_link_autoneg(sc);
++    BOOLEAN linkUp = re_link_ok(sc) ? TRUE : FALSE;
+ 
+-        UINT32 msr = 0;
++    // Read the PHY status before the reset below: the reset clears the very
++    // bits that the link state is read from.
++    UINT32 msr = 0;
+ 
++    if (linkUp) {
+         if (adapter->isRTL8125)
+             msr = CSR_READ_4(sc, RE_PHY_STATUS);
+         else
+             msr = CSR_READ_1(sc, RE_PHY_STATUS);
++    }
+ 
+-        NET_IF_MEDIA_DUPLEX_STATE duplexState = (msr & RL_PHY_STATUS_FULL_DUP) ? MediaDuplexStateFull : MediaDuplexStateHalf;
++    NET_IF_MEDIA_DUPLEX_STATE duplexState = MediaDuplexStateUnknown;
++    ULONG64 linkSpeed = NDIS_LINK_SPEED_UNKNOWN;
+ 
+-        ULONG64 linkSpeed = NDIS_LINK_SPEED_UNKNOWN;
++    if (linkUp) {
++        duplexState = (msr & RL_PHY_STATUS_FULL_DUP) ? MediaDuplexStateFull : MediaDuplexStateHalf;
+ 
+         if (msr & RL_PHY_STATUS_10M)
+             linkSpeed = 10 * MBit;
+@@ -99,6 +115,34 @@ void RtlCheckLinkStatus(_In_ RT_ADAPTER* adapter) {
+             linkSpeed = 2500 * MBit;
+         else if (msr & RL_PHY_STATUS_5000MF)
+             linkSpeed = 5000 * MBit;
++    }
++
++    RT_LINK_SNAPSHOT current;
++
++    RtLinkSnapshotInit(
++        &current,
++        linkUp ? 1 : 0,
++        (unsigned long long) linkSpeed,
++        duplexState == MediaDuplexStateFull ? 1 : 0);
++
++    // A link change interrupt does not always mean the link state changed. A
++    // reset for an unchanged state tears down and reprograms the data path for
++    // nothing, which is what made the transmit ring drift away from the chip.
++    if (RtLinkChangeNeedsReset(&adapter->LinkState, adapter->LinkStateValid, &current)) {
++        if (linkUp)
++            RtlLinkUp(adapter);
++        else
++            RtlLinkDown(adapter);
++
++        adapter->LinkState = current;
++        adapter->LinkStateValid = TRUE;
++    }
++
++    NET_ADAPTER_LINK_STATE linkState;
++
++    if (linkUp) {
++        // Check Autonegotiation
++        BOOLEAN LinkAutoNeg = re_link_autoneg(sc);
+ 
+         NET_ADAPTER_AUTO_NEGOTIATION_FLAGS autoNegotiationFlags = NetAdapterAutoNegotiationFlagNone;
+         if (LinkAutoNeg) {
+@@ -129,7 +173,6 @@ void RtlCheckLinkStatus(_In_ RT_ADAPTER* adapter) {
+             break;
+         }
+ 
+-        NET_ADAPTER_LINK_STATE linkState;
+         NET_ADAPTER_LINK_STATE_INIT(
+             &linkState,
+             linkSpeed,
+@@ -137,12 +180,8 @@ void RtlCheckLinkStatus(_In_ RT_ADAPTER* adapter) {
+             duplexState,
+             pauseFunctions,
+             autoNegotiationFlags);
+-        NetAdapterSetLinkState(adapter->NetAdapter, &linkState);
+     }
+     else {
+-        RtlLinkDown(adapter);
+-
+-        NET_ADAPTER_LINK_STATE linkState;
+         NET_ADAPTER_LINK_STATE_INIT(
+             &linkState,
+             NDIS_LINK_SPEED_UNKNOWN,
+@@ -150,8 +189,9 @@ void RtlCheckLinkStatus(_In_ RT_ADAPTER* adapter) {
+             MediaDuplexStateUnknown,
+             NetAdapterPauseFunctionTypeUnknown,
+             NetAdapterAutoNegotiationFlagNone);
+-        NetAdapterSetLinkState(adapter->NetAdapter, &linkState);
+     }
+ 
++    NetAdapterSetLinkState(adapter->NetAdapter, &linkState);
++
+     TraceExit();
+ }
+\ No newline at end of file
+diff --git a/drivers/linkstate.h b/drivers/linkstate.h
+new file mode 100644
+index 0000000..00832c2
+--- /dev/null
++++ b/drivers/linkstate.h
+@@ -0,0 +1,70 @@
++/* Pure logic for the link state and for the decision "does the chip need a reset".
++   This file only compares numbers. It touches no hardware and needs no system
++   header, so it can be tested on a PC as an ordinary program. */
++#pragma once
++
++/* One link reading. Link change interrupts can arrive more often than the state
++   really changes, and comparing these three values tells the two apart. */
++typedef struct _RT_LINK_SNAPSHOT
++{
++    int Up;                    /* 1 when the link is connected */
++    unsigned long long Speed;  /* bit/s; written as 0 when not connected */
++    int FullDuplex;            /* 1 for full duplex; written as 0 when not connected */
++} RT_LINK_SNAPSHOT;
++
++static __inline void
++RtLinkSnapshotInit(
++    RT_LINK_SNAPSHOT* snapshot,
++    int up,
++    unsigned long long speed,
++    int fullDuplex
++)
++{
++    snapshot->Up = up ? 1 : 0;
++    snapshot->Speed = up ? speed : 0ull;
++    snapshot->FullDuplex = up ? (fullDuplex ? 1 : 0) : 0;
++}
++
++/* Whether two readings describe the same link state. Speed and duplex are not
++   compared while the link is down: the PHY reports meaningless values then. */
++static __inline int
++RtLinkSnapshotSame(
++    RT_LINK_SNAPSHOT const* previous,
++    RT_LINK_SNAPSHOT const* current
++)
++{
++    if (previous->Up != current->Up) {
++        return 0;
++    }
++
++    if (!current->Up) {
++        return 1;
++    }
++
++    if (previous->Speed != current->Speed) {
++        return 0;
++    }
++
++    if (previous->FullDuplex != current->FullDuplex) {
++        return 0;
++    }
++
++    return 1;
++}
++
++/* Whether this reading needs a chip reset. The first reading always does: at
++   that point it is unknown whether the hardware and the driver start the
++   transmit and receive rings from the same place. */
++static __inline int
++RtLinkChangeNeedsReset(
++    RT_LINK_SNAPSHOT const* previous,
++    int previousValid,
++    RT_LINK_SNAPSHOT const* current
++)
++{
++    if (!previousValid) {
++        return 1;
++    }
++
++    return !RtLinkSnapshotSame(previous, current);
++}
+diff --git a/drivers/rxqueue.cpp b/drivers/rxqueue.cpp
+index f03b661..bb28e76 100644
+--- a/drivers/rxqueue.cpp
++++ b/drivers/rxqueue.cpp
+@@ -325,6 +325,38 @@ RxPostBuffers(
+     }
+ }
+ 
++// Hand the address of the receive descriptor ring to the chip. It is written
++// again after every chip reset: the reset drops the address the queue start
++// programmed.
++static
++void
++RtProgramRxRingAddress(
++    _In_ RT_RXQUEUE* rx
++)
++{
++    re_softc* sc = &rx->Adapter->bsdData;
++
++    if (rx->QueueId == 0)
++    {
++        PHYSICAL_ADDRESS pa = WdfCommonBufferGetAlignedLogicalAddress(rx->RxdArray);
++        CSR_WRITE_4(sc, RE_RXADDR0, pa.LowPart);
++        CSR_WRITE_4(sc, RE_RXADDR1, pa.HighPart);
++    }
++}
++
++// Put the receive ring back to the state the chip expects after a reset: every
++// descriptor points at the buffer of its fragment again and owns it, the ring
++// start address is written to the chip, and the chip and the driver count the
++// descriptors from the same fragment. The caller must have stopped the chip.
++void
++RtResetRxRing(
++    _In_ RT_RXQUEUE* rx
++)
++{
++    RxSlideBuffers(rx);
++    RtProgramRxRingAddress(rx);
++}
++
+ NTSTATUS
+ RtRxQueueInitialize(
+     _In_ NETPACKETQUEUE rxQueue,
+@@ -386,25 +418,15 @@ EvtRxQueueStart(
+ {
+     RT_RXQUEUE* rx = RtGetRxQueueContext(rxQueue);
+     RT_ADAPTER* adapter = rx->Adapter;
+-    re_softc* sc = &adapter->bsdData;
+ 
+     RtlZeroMemory(rx->RxdBase, rx->RxdSize);
+ 
+     rx->DescStartIdx = 0;
+ 
+-    PHYSICAL_ADDRESS pa = WdfCommonBufferGetAlignedLogicalAddress(rx->RxdArray);
+-    if (rx->QueueId == 0)
+-    {
+-        CSR_WRITE_4(sc, RE_RXADDR0, pa.LowPart);
+-        CSR_WRITE_4(sc, RE_RXADDR1, pa.HighPart);
+-    }
+-    else
+-    {
+-        //GigaMacSetReceiveDescriptorStartAddress(adapter, rx->QueueId, pa);
+-    }
+-
+     WdfSpinLockAcquire(adapter->Lock);
+ 
++    RtProgramRxRingAddress(rx);
++
+     /*if (!(adapter->CSRAddress->CmdReg & CR_RE))
+     {
+         adapter->CSRAddress->CmdReg |= CR_RE;
+@@ -442,10 +464,14 @@ EvtRxQueueStop(
+         //rx->Adapter->CSRAddress->CmdReg &= ~CR_RE;
+     }
+ 
+-    RtRxQueueSetInterrupt(rx, false);
+     rx->Adapter->RxQueues[rx->QueueId] = WDF_NO_HANDLE;
+ 
+     WdfSpinLockRelease(rx->Adapter->Lock);
++
++    // RtRxQueueSetInterrupt waits for the deferred procedure calls to finish,
++    // and those can wait for the adapter lock, so it is called without the lock
++    // held.
++    RtRxQueueSetInterrupt(rx, false);
+ }
+ 
+ _Use_decl_annotations_
+@@ -491,9 +517,15 @@ EvtRxQueueAdvance(
+ 
+     RT_RXQUEUE* rx = RtGetRxQueueContext(rxQueue);
+ 
++    // A chip reset reposts every receive descriptor. Indicating packets must not
++    // run in the middle of it, so both take the adapter lock.
++    WdfSpinLockAcquire(rx->Adapter->Lock);
++
+     RxIndicateReceives(rx);
+     RxPostBuffers(rx);
+ 
++    WdfSpinLockRelease(rx->Adapter->Lock);
++
+     TraceExit();
+ }
+ 
+@@ -509,7 +541,11 @@ EvtRxQueueCancel(
+ 
+     WdfSpinLockAcquire(rx->Adapter->Lock);
+ 
+-    re_stop(&rx->Adapter->bsdData);
++    // Registers are not accessible while the chip is powered down.
++    if (!rx->Adapter->bsdData.prohibit_access_reg)
++    {
++        re_stop(&rx->Adapter->bsdData);
++    }
+ 
+     WdfSpinLockRelease(rx->Adapter->Lock);
+ 
+diff --git a/drivers/rxqueue.h b/drivers/rxqueue.h
+index 9c1b7e4..2f2051b 100644
+--- a/drivers/rxqueue.h
++++ b/drivers/rxqueue.h
+@@ -35,6 +35,8 @@ RxSlideBuffers(
+ 	_In_ RT_RXQUEUE* rx
+ );
+ 
++void RtResetRxRing(_In_ RT_RXQUEUE* rx);
++
+ EVT_WDF_OBJECT_CONTEXT_DESTROY EvtRxQueueDestroy;
+ 
+ EVT_PACKET_QUEUE_SET_NOTIFICATION_ENABLED EvtRxQueueSetNotificationEnabled;
+diff --git a/drivers/txqueue.cpp b/drivers/txqueue.cpp
+index ebdb237..c838196 100644
+--- a/drivers/txqueue.cpp
++++ b/drivers/txqueue.cpp
+@@ -390,6 +390,35 @@ RtFlushTransation(
+         CSR_WRITE_1(sc, RE_TPPOLL, tx->Priority);
+ }
+ 
++// Hand the address of the transmit descriptor ring to the chip. It is written
++// again after every chip reset: the reset drops the address the queue start
++// programmed, and the hardware would send from wherever its own pointer was
++// left.
++static
++void
++RtProgramTxRingAddress(
++    _In_ RT_TXQUEUE* tx
++)
++{
++    re_softc* sc = &tx->Adapter->bsdData;
++
++    PHYSICAL_ADDRESS pa = WdfCommonBufferGetAlignedLogicalAddress(tx->TxdArray);
++
++    switch (tx->Priority)
++    {
++    case RE_NPQ:
++    case RE_NPQ_8125:
++        CSR_WRITE_4(sc, RE_TXADDR0, pa.LowPart);
++        CSR_WRITE_4(sc, RE_TXADDR1, pa.HighPart);
++        break;
++
++    case RE_HPQ:
++        CSR_WRITE_4(sc, RE_TXADDR2, pa.LowPart);
++        CSR_WRITE_4(sc, RE_TXADDR3, pa.HighPart);
++        break;
++    }
++}
++
+ static
+ bool
+ RtIsPacketTransferComplete(
+@@ -496,9 +525,15 @@ EvtTxQueueAdvance(
+ 
+     RT_TXQUEUE* tx = RtGetTxQueueContext(txQueue);
+ 
++    // A chip reset reprograms the transmit ring. Posting and completing must not
++    // run in the middle of it, so both take the adapter lock.
++    WdfSpinLockAcquire(tx->Adapter->Lock);
++
+     RtTransmitPackets(tx);
+     RtCompleteTransmitPackets(tx);
+ 
++    WdfSpinLockRelease(tx->Adapter->Lock);
++
+     TraceExit();
+ }
+ 
+@@ -525,7 +560,6 @@ EvtTxQueueStart(
+ {
+     RT_TXQUEUE* tx = RtGetTxQueueContext(txQueue);
+     RT_ADAPTER* adapter = tx->Adapter;
+-    re_softc* sc = &adapter->bsdData;
+ 
+     RtlZeroMemory(tx->TxdBase, tx->TxSize);
+ 
+@@ -538,21 +572,7 @@ EvtTxQueueStart(
+     // Max transmit packet size
+     //adapter->CSRAddress->MtpsReg.MTPS = (RT_MAX_FRAME_SIZE + 128 - 1) / 128;
+ 
+-    PHYSICAL_ADDRESS pa = WdfCommonBufferGetAlignedLogicalAddress(tx->TxdArray);
+-
+-    switch (tx->Priority)
+-    {
+-    case RE_NPQ:
+-    case RE_NPQ_8125:
+-        CSR_WRITE_4(sc, RE_TXADDR0, pa.LowPart);
+-        CSR_WRITE_4(sc, RE_TXADDR1, pa.HighPart);
+-        break;
+-
+-    case RE_HPQ:
+-        CSR_WRITE_4(sc, RE_TXADDR2, pa.LowPart);
+-        CSR_WRITE_4(sc, RE_TXADDR3, pa.HighPart);
+-        break;
+-    }
++    RtProgramTxRingAddress(tx);
+ 
+     // XXX we need to only enable TE on "last" queue
+     //adapter->CSRAddress->CmdReg |= CR_TE;
+@@ -573,6 +593,7 @@ EvtTxQueueStop(
+ )
+ {
+     RT_TXQUEUE* tx = RtGetTxQueueContext(txQueue);
++    BOOLEAN lastQueue = FALSE;
+ 
+     WdfSpinLockAcquire(tx->Adapter->Lock);
+ 
+@@ -585,15 +606,21 @@ EvtTxQueueStop(
+         }
+     }
+ 
+-    if (1 == count)
+-    {
+-        //tx->Adapter->CSRAddress->CmdReg &= ~CR_TE;
+-        RtTxQueueSetInterrupt(tx, false);
+-    }
++    lastQueue = (1 == count) ? TRUE : FALSE;
+ 
+     tx->Adapter->TxQueues[tx->QueueId] = WDF_NO_HANDLE;
+ 
+     WdfSpinLockRelease(tx->Adapter->Lock);
++
++    if (lastQueue)
++    {
++        //tx->Adapter->CSRAddress->CmdReg &= ~CR_TE;
++
++        // RtTxQueueSetInterrupt waits for the deferred procedure calls to
++        // finish, and those can wait for the adapter lock, so it is called
++        // without the lock held.
++        RtTxQueueSetInterrupt(tx, false);
++    }
+ }
+ 
+ _Use_decl_annotations_
+@@ -660,6 +687,14 @@ RtResetTxRing(
+     pr->NextIndex = pr->EndIndex;
+     fr->BeginIndex = fr->EndIndex;
+     fr->NextIndex = fr->EndIndex;
++
++    // The chip reads its descriptors from this address, so write it back before
++    // the transmit path is enabled again. Skip when registers are inaccessible
++    // (for example, EvtTxQueueCancel while powered down).
++    if (!tx->Adapter->bsdData.prohibit_access_reg)
++    {
++        RtProgramTxRingAddress(tx);
++    }
+ }
+ 
+ /*++

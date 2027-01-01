@@ -1,0 +1,53 @@
+diff -ru a/drivers/device.cpp b/drivers/device.cpp
+--- a/drivers/device.cpp	2026-12-22 13:55:22.247451435 -0600
++++ b/drivers/device.cpp	2026-12-22 13:55:22.332819686 -0600
+@@ -113,6 +113,36 @@
+     }
+ }
+ 
++// A board whose chip has no address of its own gets a random one. Keep it in the device's hardware key, so
++// that it stays the same after a restart. Without the key, the new address is used, as before.
++static void
++RtKeepGeneratedAddress(
++    _In_ RT_ADAPTER* adapter)
++{
++    DECLARE_CONST_UNICODE_STRING(name, L"GeneratedMacAddress");
++    UCHAR* address = adapter->PermanentAddress.Address;
++    UCHAR saved[ETHERNET_LENGTH_OF_ADDRESS] = {};
++    ULONG length = 0;
++    ULONG type = 0;
++    WDFKEY key;
++
++    if (!NT_SUCCESS(WdfDeviceOpenRegistryKey(adapter->WdfDevice, PLUGPLAY_REGKEY_DEVICE,
++        KEY_READ | KEY_WRITE, WDF_NO_OBJECT_ATTRIBUTES, &key))) {
++        return;
++    }
++
++    NTSTATUS status = WdfRegistryQueryValue(key, &name, sizeof(saved), saved, &length, &type);
++    // Locally administered, not multicast: what the driver generates
++    if (NT_SUCCESS(status) && type == REG_BINARY && length == sizeof(saved) && (saved[0] & 3) == 2) {
++        RtlCopyMemory(address, saved, sizeof(saved));
++        re_rar_set(&adapter->bsdData, address);
++    }
++    else {
++        (void)WdfRegistryAssignValue(key, &name, REG_BINARY, ETHERNET_LENGTH_OF_ADDRESS, address);
++    }
++    WdfRegistryClose(key);
++}
++
+ NTSTATUS
+ RtInitializeHardware(
+     _In_ RT_ADAPTER* adapter,
+@@ -189,8 +219,11 @@
+ 
+     re_get_hw_mac_address(&adapter->bsdData, adapter->PermanentAddress.Address);
+     adapter->PermanentAddress.Length = ETHERNET_LENGTH_OF_ADDRESS;
++    if (adapter->bsdData.random_mac) {
++        RtKeepGeneratedAddress(adapter);
++    }
+ 
+-    if (adapter->OverrideAddress) {
++    if (!adapter->OverrideAddress) {
+         RtlCopyMemory(&adapter->CurrentAddress, &adapter->PermanentAddress, sizeof(adapter->PermanentAddress));
+     }
+ 
