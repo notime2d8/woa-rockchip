@@ -61,6 +61,8 @@ typedef struct {
     upd_u64 Now;
     int Vbus;
     int VbusCycles;
+    int Stuck;          /* the RX FIFO never reads empty */
+    int I2cDead;        /* no transfer on the bus works */
     PARTNER *P;
     int Verbose;
 } SIM;
@@ -274,12 +276,12 @@ static int SimRead(void *c, upd_u8 r, upd_u8 *v)
 {
     (void)c;
     S.Now += 50;
-    if (Pt.Type == -1)
+    if (Pt.Type == -1 || S.I2cDead)
         return 0;
     switch (r) {
     case 0x01: *v = 0x91; break;
     case 0x40: *v = Status0(); break;
-    case 0x41: *v = Pending() ? 0 : 0x20; break;
+    case 0x41: *v = Pending() || S.Stuck ? 0 : 0x20; break;
     case 0x3E: *v = S.IrqA; S.IrqA = 0; break;
     case 0x3F: case 0x42: *v = 0; break;
     case 0x43: *v = Pending() ? S.Rx[S.RxHead++ % sizeof(S.Rx)] : 0; break;
@@ -292,7 +294,7 @@ static int SimWrite(void *c, upd_u8 r, upd_u8 v)
 {
     (void)c;
     S.Now += 50;
-    if (Pt.Type == -1)
+    if (Pt.Type == -1 || S.I2cDead)
         return 0;
     if (r == 0x0C && (v & 1)) {             /* software reset */
         memset(S.Reg, 0, sizeof(S.Reg));
@@ -332,7 +334,7 @@ static int SimWriteBurst(void *c, upd_u8 r, const upd_u8 *b, upd_u32 n)
 {
     (void)c;
     S.Now += 50 * n;
-    if (Pt.Type == -1)
+    if (Pt.Type == -1 || S.I2cDead)
         return 0;
     if (r == 0x43)
         TxFifo(b, n);
@@ -507,6 +509,42 @@ static void TestUsbDisk(void)
     CHECK(Port.State == RkPortIdle && S.Vbus == 0);
 }
 
+/* An I2C bus that fails for a while says nothing about the plug. */
+static void TestI2cOutage(int Type, upd_u32 Mode, RK_PORT_STATE State)
+{
+    int cycles;
+
+    Fresh(Type, 1, Mode);
+    Pt.Pd = Mode != 0;
+    if (Type == T_SOURCE) {
+        RkPortInit(&Port, &Ops, 1500, 1, 0);
+        RkPortStart(&Port);
+    } else {
+        StartIdle();
+        (void)PollUntilAttached();
+    }
+    CHECK(Port.State == State);
+    cycles = S.VbusCycles;
+
+    S.I2cDead = 1;
+    for (int i = 0; i < 20; i++)
+        CHECK(!(RkPortPoll(&Port) & RK_PORT_EV_DETACHED));
+    CHECK(Port.State == State && S.VbusCycles == cycles);
+    S.I2cDead = 0;
+    for (int i = 0; i < 5; i++)
+        RkPortPoll(&Port);
+    CHECK(Port.State == State && S.VbusCycles == cycles);
+
+    /* one open reading, a failure, one more: still a detach */
+    Pt.Type = T_OPEN;
+    RkPortPoll(&Port);
+    S.I2cDead = 1;
+    RkPortPoll(&Port);
+    S.I2cDead = 0;
+    RkPortPoll(&Port);
+    CHECK(Port.State == RkPortIdle && S.Vbus == 0);
+}
+
 static void TestCharger(void)
 {
     Fresh(T_SOURCE, 1, 0);
@@ -600,6 +638,21 @@ static void TestNoChip(void)
     RkPortInit(&Port, &Ops, 1500, 1, 0);
     RkPortStart(&Port);
     CHECK(Port.State == RkPortOff);
+}
+
+/* A FIFO that never reads empty: the worker still gets its turn back. */
+static void TestStuckFifo(void)
+{
+    upd_u64 t0;
+
+    Fresh(T_SINK, 1, MODE_ADAPTER);
+    StartIdle();
+    (void)PollUntilAttached();
+    S.Stuck = 1;
+    t0 = S.Now;
+    for (int i = 0; i < 20; i++)
+        (void)RkPortPoll(&Port);
+    CHECK(S.Now - t0 < 120000000u);     /* it returned, within two minutes of the port's clock */
 }
 
 /* ---- the PHY against fake registers ---- */
@@ -698,11 +751,15 @@ int main(void)
     TestHotplugAdapter(0);
     TestDock();
     TestUsbDisk();
+    TestI2cOutage(T_SINK, 0, RkPortSinkUsb);
+    TestI2cOutage(T_SINK, MODE_ADAPTER, RkPortSinkDp);
+    TestI2cOutage(T_SOURCE, 0, RkPortSource);
     TestCharger();
     TestAdopt();
     TestAdoptNoSoftReset();
     TestPartnerSoftAndHardReset();
     TestNoChip();
+    TestStuckFifo();
     TestPhy();
     if (fails) {
         printf("%d check(s) failed\n", fails);
