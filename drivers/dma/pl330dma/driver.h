@@ -75,9 +75,15 @@ typedef struct _PL330DMA_THREAD_CALLBACK {
 
 typedef struct _PL330DMA_THREAD {
     UINT8 Id;
+    /* The peripheral request line this channel serves: its own number,
+     * unless GetHandle was asked for a request at or above the channel
+     * count (RK3576 spdif_tx3 is request 29 on an 8-channel DMAC). */
+    UINT8 Peripheral;
     int ev;
     /* If the channel isn't in use yet */
     BOOLEAN Free;
+    /* Given back while it did not stop: nobody's, but not free either */
+    BOOLEAN Stuck;
     /* Parent Device */
     struct _PL330DMA_CONTEXT *Device;
     /* Only 1 at a time */
@@ -87,6 +93,10 @@ typedef struct _PL330DMA_THREAD {
 
     /* Index of last submitted request (or -1 if stopped) */
     BOOLEAN ReqRunning;
+
+    /* Set by the interrupt handler, which killed the faulting thread. Its
+     * transfer is over, but ReqRunning stays until a stop or a start. */
+    volatile LONG Faulted;
 } PL330DMA_THREAD, *PPL330DMA_THREAD;
 
 typedef struct _PL330DMA_CONTEXT
@@ -117,6 +127,13 @@ typedef struct _PL330DMA_CONTEXT
 
     //Interrupt Context
     UINT32 irqLastEvents;
+
+    //INTEN and a channel's start and stop. Never taken by the interrupt handler
+    KSPIN_LOCK DmaLock;
+
+    //The debug registers, shared with the interrupt handler: held at
+    //HIGH_LEVEL, for a few register accesses only. Taken inside DmaLock
+    KSPIN_LOCK DbgLock;
 } PL330DMA_CONTEXT, *PPL330DMA_CONTEXT;
 
 WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(PL330DMA_CONTEXT, GetDeviceContext)
@@ -149,6 +166,7 @@ BOOLEAN _start(PPL330DMA_THREAD Thread);
 
 PPL330DMA_THREAD GetHandle(PPL330DMA_CONTEXT pDevice, int Idx);
 BOOLEAN FreeHandle(PPL330DMA_CONTEXT pDevice, PPL330DMA_THREAD Thread);
+BOOLEAN StopAllThreads(PPL330DMA_CONTEXT pDevice);
 void StopThread(PPL330DMA_CONTEXT pDevice, PPL330DMA_THREAD Thread);
 void GetThreadRegisters(PPL330DMA_CONTEXT pDevice, PPL330DMA_THREAD Thread, UINT32* cpc, UINT32* sa, UINT32* da);
 
@@ -158,6 +176,15 @@ NTSTATUS SubmitAudioDMA(
     BOOLEAN fromDevice,
     UINT32 srcAddr, UINT32 dstAddr,
     UINT32 len, UINT32 periodLen
+);
+
+NTSTATUS SubmitAudioDMAFrom(
+    PPL330DMA_CONTEXT pDevice,
+    PPL330DMA_THREAD Thread,
+    BOOLEAN fromDevice,
+    UINT32 srcAddr, UINT32 dstAddr,
+    UINT32 len, UINT32 periodLen,
+    UINT32 startOffset
 );
 
 NTSTATUS RegisterNotificationCallback(
