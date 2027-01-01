@@ -2,8 +2,8 @@
  * encoder.cpp - rkvencmft.dll, the RK3588's H.264 and HEVC encoders for
  * Media Foundation
  *
- * Asynchronous hardware MFTs, one class for both: NV12, I420 or YV12 pictures
- * in system memory in, H.264 or HEVC out. ProcessInput copies the picture into a buffer of the driver,
+ * Asynchronous hardware MFTs, one class for both: NV12, I420, YV12 or
+ * 32-bit RGB pictures, in system memory or in Direct3D 11 textures, in, H.264 or HEVC out. ProcessInput copies the picture into a buffer of the driver,
  * which is NV12, and returns; a thread per encoder picks the QP (ratecontrol.c), has
  * rkvenc.sys encode the picture and hands the result out. Two or three
  * pictures are in flight, in their order; there are no B pictures.
@@ -28,6 +28,7 @@
 #include <mferror.h>
 #include <mfidl.h>
 #include <mftransform.h>
+#include <d3d11.h>
 #include <strmif.h>
 #include <codecapi.h>
 #include <wrl/client.h>
@@ -36,7 +37,8 @@
 #include <cstdio>
 #include <deque>
 #include <new>
-#if defined(_M_ARM64) || defined(__aarch64__)
+#if defined(_M_ARM64) || defined(__aarch64__) || defined(__arm64ec__)
+#define RKM_NEON
 #include <arm_neon.h>
 #endif
 
@@ -196,18 +198,21 @@ static const Codec g_codecs[] = {
 };
 
 /* What the encoders take, in the order they offer them. The planar ones are
- * for programs that do not convert, such as ffmpeg. */
+ * for programs that do not convert, such as ffmpeg; the RGB ones for programs
+ * that record the screen, whose textures the graphics driver cannot convert. */
 struct InputFormat {
     const GUID *id;
     const char *name;
-    bool planar, v_first;
+    bool planar, v_first, rgb;
 };
 
 static const InputFormat g_inputs[] = {
-    { &MFVideoFormat_NV12, "NV12", false, false },
-    { &MFVideoFormat_IYUV, "IYUV", true, false },
-    { &MFVideoFormat_I420, "I420", true, false },
-    { &MFVideoFormat_YV12, "YV12", true, true },
+    { &MFVideoFormat_NV12, "NV12", false, false, false },
+    { &MFVideoFormat_IYUV, "IYUV", true, false, false },
+    { &MFVideoFormat_I420, "I420", true, false, false },
+    { &MFVideoFormat_YV12, "YV12", true, true, false },
+    { &MFVideoFormat_RGB32, "RGB32", false, false, true },
+    { &MFVideoFormat_ARGB32, "ARGB32", false, false, true },
 };
 static const DWORD kInputs = sizeof(g_inputs) / sizeof(g_inputs[0]);
 
@@ -216,7 +221,7 @@ static void Interleave(const BYTE *u, const BYTE *v, unsigned char *to, UINT32 n
 {
     UINT32 x = 0;
 
-#if defined(_M_ARM64) || defined(__aarch64__)
+#ifdef RKM_NEON
     for (; x + 16 <= n; x += 16) {
         uint8x16x2_t uv;
 
@@ -228,6 +233,59 @@ static void Interleave(const BYTE *u, const BYTE *v, unsigned char *to, UINT32 n
     for (; x < n; x++) {
         to[2 * (size_t)x] = u[x];
         to[2 * (size_t)x + 1] = v[x];
+    }
+}
+
+/* RGB to YCbCr of the 16 to 235 range, in 256ths: R, G, B for Y, U and V */
+struct Matrix {
+    short y[3], u[3], v[3];
+};
+static const Matrix g_bt601 = { { 66, 129, 25 }, { -38, -74, 112 }, { 112, -94, -18 } };
+static const Matrix g_bt709 = { { 47, 157, 16 }, { -26, -86, 112 }, { 112, -102, -10 } };
+
+/* Two lines of BGRX to two of Y and one of UV, which are write combined. n is even. */
+static void FromRgb(const Matrix &m, const BYTE *a, const BYTE *b, unsigned char *y0, unsigned char *y1,
+                    unsigned char *uv, UINT32 n)
+{
+    UINT32 x = 0;
+
+#ifdef RKM_NEON
+    const uint8x8_t yr = vdup_n_u8((uint8_t)m.y[0]), yg = vdup_n_u8((uint8_t)m.y[1]), yb = vdup_n_u8((uint8_t)m.y[2]);
+    const uint8x16_t low = vdupq_n_u8(16);
+    const uint8x8_t middle = vdup_n_u8(128);
+
+    for (; x + 16 <= n; x += 16) {
+        const uint8x16x4_t p[2] = { vld4q_u8(a + 4 * (size_t)x), vld4q_u8(b + 4 * (size_t)x) };
+        int16x8_t c[3];
+        uint8x8x2_t out;
+
+        for (int i = 0; i < 2; i++) {
+            uint16x8_t l = vmull_u8(vget_low_u8(p[i].val[2]), yr), h = vmull_u8(vget_high_u8(p[i].val[2]), yr);
+
+            l = vmlal_u8(vmlal_u8(l, vget_low_u8(p[i].val[1]), yg), vget_low_u8(p[i].val[0]), yb);
+            h = vmlal_u8(vmlal_u8(h, vget_high_u8(p[i].val[1]), yg), vget_high_u8(p[i].val[0]), yb);
+            vst1q_u8((i ? y1 : y0) + x, vaddq_u8(vcombine_u8(vrshrn_n_u16(l, 8), vrshrn_n_u16(h, 8)), low));
+        }
+        for (int i = 0; i < 3; i++)     /* the mean of four pixels: B, G, R */
+            c[i] = vreinterpretq_s16_u16(vrshrq_n_u16(vpadalq_u8(vpaddlq_u8(p[0].val[i]), p[1].val[i]), 2));
+        out.val[0] = vadd_u8(vreinterpret_u8_s8(vrshrn_n_s16(
+            vmlaq_n_s16(vmlaq_n_s16(vmulq_n_s16(c[2], m.u[0]), c[1], m.u[1]), c[0], m.u[2]), 8)), middle);
+        out.val[1] = vadd_u8(vreinterpret_u8_s8(vrshrn_n_s16(
+            vmlaq_n_s16(vmlaq_n_s16(vmulq_n_s16(c[2], m.v[0]), c[1], m.v[1]), c[0], m.v[2]), 8)), middle);
+        vst2_u8(uv + x, out);
+    }
+#endif
+    for (; x + 2 <= n; x += 2) {
+        const BYTE *p[4] = { a + 4 * (size_t)x, a + 4 * (size_t)x + 4, b + 4 * (size_t)x, b + 4 * (size_t)x + 4 };
+        unsigned char *y[4] = { y0 + x, y0 + x + 1, y1 + x, y1 + x + 1 };
+        int c[3];
+
+        for (int i = 0; i < 4; i++)
+            *y[i] = (unsigned char)(16 + ((m.y[0] * p[i][2] + m.y[1] * p[i][1] + m.y[2] * p[i][0] + 128) >> 8));
+        for (int i = 0; i < 3; i++)
+            c[i] = (p[0][i] + p[1][i] + p[2][i] + p[3][i] + 2) >> 2;
+        uv[x] = (unsigned char)(128 + ((m.u[0] * c[2] + m.u[1] * c[1] + m.u[2] * c[0] + 128) >> 8));
+        uv[x + 1] = (unsigned char)(128 + ((m.v[0] * c[2] + m.v[1] * c[1] + m.v[2] * c[0] + 128) >> 8));
     }
 }
 
@@ -332,6 +390,8 @@ public:
             hr = attributes_->SetString(MFT_ENUM_HARDWARE_URL_Attribute, codec_.url);
         if (SUCCEEDED(hr))
             hr = attributes_->SetString(MFT_ENUM_HARDWARE_VENDOR_ID_Attribute, RKM_VENDOR);
+        if (SUCCEEDED(hr))
+            hr = attributes_->SetUINT32(MF_SA_D3D11_AWARE, TRUE);
         /* 3840x2160 at 30 pictures a second, in macroblocks */
         if (SUCCEEDED(hr))
             hr = attributes_->SetUINT32(MF_VIDEO_MAX_MB_PER_SEC, 240 * 135 * 30);
@@ -394,7 +454,7 @@ public:
         ZeroMemory(info, sizeof(*info));
         info->dwFlags = MFT_INPUT_STREAM_WHOLE_SAMPLES | MFT_INPUT_STREAM_SINGLE_SAMPLE_PER_BUFFER |
                         MFT_INPUT_STREAM_FIXED_SAMPLE_SIZE;
-        info->cbSize = width_ * height_ * 3 / 2;
+        info->cbSize = format_->rgb ? width_ * height_ * 4 : width_ * height_ * 3 / 2;
         return S_OK;
     }
     STDMETHODIMP GetOutputStreamInfo(DWORD id, MFT_OUTPUT_STREAM_INFO *info) override
@@ -433,6 +493,8 @@ public:
             return MF_E_INVALIDSTREAMNUMBER;
         if (!output_)
             return MF_E_TRANSFORM_TYPE_NOT_SET;
+        for (DWORD i = 0; rgb_only_ && i < kInputs && !g_inputs[i].rgb; i++)
+            index++;
         if (index >= kInputs)
             return MF_E_NO_MORE_TYPES;
         return MakeType(*g_inputs[index].id, type);
@@ -581,7 +643,7 @@ public:
         (void)MFGetAttributeSize(type, MF_MT_FRAME_SIZE, &w, &h);
         while (f < kInputs && !Is(type, *g_inputs[f].id))
             f++;
-        if (f == kInputs || w != width_ || h != height_) {
+        if (f == kInputs || w != width_ || h != height_ || (rgb_only_ && !g_inputs[f].rgb)) {
             Log("SetInputType: refused (%s %ux%u, output %ux%u)", f == kInputs ? "another format" : g_inputs[f].name, w,
                 h, width_, height_);
             return MF_E_INVALIDMEDIATYPE;
@@ -590,7 +652,15 @@ public:
         if (!(flags & MFT_SET_TYPE_TEST_ONLY)) {
             input_ = type;
             format_ = &g_inputs[f];
-            source_stride_ = (INT32)MFGetAttributeUINT32(type, MF_MT_DEFAULT_STRIDE, w);
+            /* RGB in memory has its last line first unless the type says otherwise */
+            source_stride_ = (INT32)MFGetAttributeUINT32(type, MF_MT_DEFAULT_STRIDE,
+                                                         format_->rgb ? (UINT32)(-4 * (INT32)w) : w);
+            /* what a player assumes when the stream does not say */
+            matrix_ = &g_bt709;
+            if (MFGetAttributeUINT32(output_.Get(), MF_MT_YUV_MATRIX,
+                                     h > 576 ? MFVideoTransferMatrix_BT709 : MFVideoTransferMatrix_BT601) ==
+                MFVideoTransferMatrix_BT601)
+                matrix_ = &g_bt601;
         }
         return S_OK;
     }
@@ -629,7 +699,7 @@ public:
         if (shutdown_)
             return MF_E_SHUTDOWN;
         if (message == MFT_MESSAGE_SET_D3D_MANAGER)
-            return param ? E_NOTIMPL : S_OK;    /* pictures in system memory only */
+            return SetManager(reinterpret_cast<IUnknown *>(param));
         if (Locked())
             return MF_E_TRANSFORM_ASYNC_LOCKED;
         switch (message) {
@@ -720,7 +790,13 @@ public:
                 return hr;
             }
         }
+        LARGE_INTEGER before, after, freq;
+        QueryPerformanceCounter(&before);
         hr = CopyPicture(sample, b->data, j);
+        QueryPerformanceCounter(&after);
+        QueryPerformanceFrequency(&freq);
+        copy_us_ += (unsigned long long)(after.QuadPart - before.QuadPart) * 1000000 / freq.QuadPart;
+        copied_++;
         if (FAILED(hr)) {
             Log("the picture cannot be read: 0x%08lx", (unsigned long)hr);
             return hr;
@@ -811,8 +887,8 @@ public:
             CloseHandle(thread);
         }
         device_.Close();
-        Log("shut down after %u pictures, %u of them IDR, %u encoded twice, %.2f ms each in the encoder", done_, keys_,
-            again_, done_ ? busy_us_ / 1000.0 / done_ : 0.0);
+        Log("shut down after %u pictures, %u of them IDR, %u encoded twice, %.2f ms each in the encoder, %.2f ms to copy",
+            done_, keys_, again_, done_ ? busy_us_ / 1000.0 / done_ : 0.0, copied_ ? copy_us_ / 1000.0 / copied_ : 0.0);
         return events_ ? events_->Shutdown() : S_OK;
     }
     STDMETHODIMP GetShutdownStatus(MFSHUTDOWN_STATUS *status) override
@@ -1049,6 +1125,39 @@ private:
         return c;
     }
 
+    /* Textures are read through Media Foundation's own copy to system memory
+     * (Lock2DSize), so the device is not kept. No Direct3D 9. Our graphics
+     * driver gives NV12 textures to some programs only; Media Foundation
+     * would put NV12 pictures into such textures for us and fail, so NV12 is
+     * refused then and the program gets another encoder. RGB always works. */
+    HRESULT SetManager(IUnknown *manager)
+    {
+        ComPtr<IMFDXGIDeviceManager> m;
+        ComPtr<ID3D11Device> device;
+        HANDLE h = nullptr;
+        ComPtr<ID3D11Texture2D> probe;
+        D3D11_TEXTURE2D_DESC d = {};
+
+        if (!manager) {
+            rgb_only_ = false;
+            return S_OK;
+        }
+        if (FAILED(manager->QueryInterface(IID_PPV_ARGS(&m))))
+            return E_NOTIMPL;
+        if (SUCCEEDED(m->OpenDeviceHandle(&h))) {
+            (void)m->GetVideoService(h, IID_PPV_ARGS(&device));
+            (void)m->CloseDeviceHandle(h);
+        }
+        /* Asked for the format alone the device says yes; only a texture tells. */
+        d.Width = d.Height = 64;
+        d.MipLevels = d.ArraySize = d.SampleDesc.Count = 1;
+        d.Format = DXGI_FORMAT_NV12;
+        d.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+        rgb_only_ = device && FAILED(device->CreateTexture2D(&d, nullptr, &probe));
+        Log("Direct3D 11 textures%s", rgb_only_ ? ", RGB only" : "");
+        return S_OK;
+    }
+
     bool Locked() { return !MFGetAttributeUINT32(attributes_.Get(), MF_TRANSFORM_ASYNC_UNLOCK, FALSE); }
 
     /* As many pictures as there is room for */
@@ -1104,6 +1213,23 @@ private:
         return S_OK;
     }
 
+    /* from: the first byte of the picture's top line. pitch may be negative. */
+    static HRESULT CopyRgb(const Matrix &m, const BYTE *from, LONG pitch, const BYTE *start, ULONGLONG length,
+                           const Job &j, unsigned char *to)
+    {
+        const ptrdiff_t last = (ptrdiff_t)pitch * (ptrdiff_t)(j.height - 1), at = from - start;
+        const ptrdiff_t line = 4 * (ptrdiff_t)j.width;
+        unsigned char *uv = to + (size_t)j.stride * j.height;
+
+        if ((pitch < 0 ? -(ptrdiff_t)pitch : (ptrdiff_t)pitch) < line || at < 0 || at + last < 0 ||
+            (ULONGLONG)(std::max(at, at + last) + line) > length)
+            return MF_E_BUFFERTOOSMALL;
+        for (UINT32 y = 0; y < j.height; y += 2)
+            FromRgb(m, from + (ptrdiff_t)y * pitch, from + (ptrdiff_t)(y + 1) * pitch, to + (size_t)y * j.stride,
+                    to + (size_t)(y + 1) * j.stride, uv + (size_t)(y / 2) * j.stride, j.width);
+        return S_OK;
+    }
+
     HRESULT CopyPicture(IMFSample *sample, unsigned char *to, const Job &j)
     {
         ComPtr<IMFMediaBuffer> buffer;
@@ -1120,6 +1246,11 @@ private:
         if (SUCCEEDED(buffer.As(&two)) &&
             SUCCEEDED(two->Lock2DSize(MF2DBuffer_LockFlags_Read, &p, &pitch, &start, &length))) {
             /* a surface may have more lines than the picture; chroma is after all of them */
+            if (format_->rgb) {
+                hr = CopyRgb(*matrix_, p, pitch, start, length, j, to);
+                (void)two->Unlock2D();
+                return hr;
+            }
             ULONGLONG lines = pitch > 0 ? (ULONGLONG)length * 2 / 3 / pitch : 0;
 
             if (lines < j.height || lines > j.height + 64)
@@ -1132,7 +1263,10 @@ private:
         hr = buffer->Lock(&p, nullptr, &length);
         if (FAILED(hr))
             return hr;
-        {
+        if (format_->rgb) {
+            pitch = source_stride_;
+            hr = CopyRgb(*matrix_, pitch < 0 ? p + (size_t)(-pitch) * (j.height - 1) : p, pitch, p, length, j, to);
+        } else {
             const ULONGLONG aligned = (j.height + 15) & ~15u;
             ULONGLONG lines = j.height;
 
@@ -1311,9 +1445,13 @@ private:
     UINT32 width_ = 0, height_ = 0, num_ = 0, den_ = 0, profile_ = 0, level_ = 0, type_bitrate_ = 0;
     const InputFormat *format_ = &g_inputs[0];
     INT32 source_stride_ = 0;
+    const Matrix *matrix_ = &g_bt709;
+    unsigned int copied_ = 0;
+    unsigned long long copy_us_ = 0;
     double fps_ = 30;
     UINT32 rate_serial_ = 0, generation_ = 0;
     ULONGLONG since_key_ = 0;
+    bool rgb_only_ = false;                     /* the program's graphics device has no NV12 textures */
     bool key_ = true;                           /* the next picture starts over */
     bool streaming_ = false, draining_ = false, encoding_ = false, shutdown_ = false;
     HRESULT failed_ = S_OK;

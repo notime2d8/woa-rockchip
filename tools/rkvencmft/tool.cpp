@@ -1,14 +1,18 @@
 /*
  * tool.cpp - rkvencmft-tool.exe: installs the encoder MFT and tries it
  *
- *   rkvencmft-tool register          copy rkvencmft.dll to Program Files and register both encoders
+ *   rkvencmft-tool register          copy rkvencmft.dll (and x86\rkvencmft.dll) to Program Files and
+ *                                    register both encoders
  *   rkvencmft-tool unregister [hevc] undo that; hevc: only take the HEVC encoder out again
  *   rkvencmft-tool list              the H.264 and HEVC encoders Media Foundation returns, in its order
  *   rkvencmft-tool test              the rules of both encoders, with short recordings
  *   rkvencmft-tool encode OUT.h264 [--size WxH] [--count N] [--fps N] [--bitrate KBIT] [--gop N]
  *                  [--profile 66|77|100] [--quality N] [--cbr] [--low-latency]
- *                  [--input nv12|iyuv|i420|yv12] [--2d] [--hevc] [--save-source OUT.nv12]
- *   rkvencmft-tool record OUT.mp4 [hevc]    let the MP4 writer of Windows choose the encoder
+ *                  [--input nv12|iyuv|i420|yv12|rgb32|argb32] [--2d] [--hevc] [--save-source OUT.nv12]
+ *   rkvencmft-tool record OUT.mp4 [hevc] [the same options] [--d3d | --manager]
+ *                                    let the MP4 writer of Windows choose the encoder, play the file
+ *                                    and compare the pictures. --d3d: from Direct3D 11 textures;
+ *                                    --manager: from memory, but the writer has a graphics device
  *   rkvencmft-tool log on|off|show   what programs ask of the encoder
  *
  * Copyright (c) 2026 Ga Hing Woo <gahing@gahingwoo.com>
@@ -20,6 +24,7 @@
 #include <windows.h>
 #include <initguid.h>
 #include <cguid.h>
+#include <d3d11_4.h>
 #include <dxgi1_2.h>
 #include <mfapi.h>
 #include <mferror.h>
@@ -31,6 +36,7 @@
 #include <sddl.h>
 #include <wrl/client.h>
 #include <algorithm>
+#include <cmath>
 #include <cstdio>
 #include <string>
 #include <vector>
@@ -85,16 +91,74 @@ static HRESULT CallDll(const std::wstring &dll, const char *entry)
     return hr;
 }
 
-/* A program may have the DLL loaded. It can be renamed then, but not replaced. */
-static bool SetAside(const std::wstring &dll)
+/* Deletes the DLL. A program may have it loaded: then it can be renamed, and
+ * the renamed file goes at the next restart. Never by its own name, or that
+ * restart would delete a DLL that was registered in between. */
+static bool Discard(const std::wstring &dll)
 {
-    std::wstring old = dll + L".old";
+    std::wstring old = dll + L"." + std::to_wstring(GetTickCount64()) + L".old";
 
-    if (!MoveFileExW(dll.c_str(), old.c_str(), MOVEFILE_REPLACE_EXISTING))
+    if (DeleteFileW(dll.c_str()) || GetLastError() == ERROR_FILE_NOT_FOUND)
+        return true;
+    if (!MoveFileExW(dll.c_str(), old.c_str(), 0))
         return false;
-    if (!DeleteFileW(old.c_str()))
-        MoveFileExW(old.c_str(), nullptr, MOVEFILE_DELAY_UNTIL_REBOOT);
+    MoveFileExW(old.c_str(), nullptr, MOVEFILE_DELAY_UNTIL_REBOOT);
     return true;
+}
+
+/* Windows' 32-bit regsvr32 with these arguments. True when it is there and says yes. */
+static bool Regsvr32(const std::wstring &arguments)
+{
+    wchar_t dir[MAX_PATH];
+    STARTUPINFOW start = { sizeof(start) };
+    PROCESS_INFORMATION p = {};
+    DWORD code = 1;
+    UINT n = GetSystemWow64DirectoryW(dir, MAX_PATH);
+
+    if (!n || n >= MAX_PATH)
+        return false;
+    std::wstring exe = std::wstring(dir) + L"\\regsvr32.exe", line = L"regsvr32.exe /s " + arguments;
+    if (!CreateProcessW(exe.c_str(), &line[0], nullptr, nullptr, FALSE, CREATE_NO_WINDOW, nullptr, nullptr, &start, &p))
+        return false;
+    if (WaitForSingleObject(p.hProcess, 60000) != WAIT_OBJECT_0)
+        TerminateProcess(p.hProcess, 1);
+    GetExitCodeProcess(p.hProcess, &code);
+    CloseHandle(p.hThread);
+    CloseHandle(p.hProcess);
+    return code == 0;
+}
+
+static std::wstring Dll32()
+{
+    return Folder(L"ProgramW6432") + L"\\x86\\" + RKM_DLL;
+}
+
+/* The DLL for 32-bit programs, from the folder x86 next to this program. The rest works without it. */
+static void Register32(const std::wstring &from)
+{
+    std::wstring dll = Dll32();
+
+    if (GetFileAttributesW(from.c_str()) == INVALID_FILE_ATTRIBUTES)
+        return;
+    CreateDirectoryW(dll.substr(0, dll.find_last_of(L'\\')).c_str(), nullptr);
+    if ((CopyFileW(from.c_str(), dll.c_str(), FALSE) ||
+         (Discard(dll) && CopyFileW(from.c_str(), dll.c_str(), FALSE))) && Regsvr32(L"\"" + dll + L"\""))
+        printf("registered: %ls\n", dll.c_str());
+    else
+        printf("32-bit programs: not registered\n");
+}
+
+static void Unregister32()
+{
+    std::wstring dll = Dll32(), dir = dll.substr(0, dll.find_last_of(L'\\'));
+
+    if (GetFileAttributesW(dll.c_str()) == INVALID_FILE_ATTRIBUTES)
+        return;
+    if (!Regsvr32(L"/u \"" + dll + L"\""))
+        printf("32-bit programs: not unregistered\n");
+    Discard(dll);
+    if (!RemoveDirectoryW(dir.c_str()))
+        MoveFileExW(dir.c_str(), nullptr, MOVEFILE_DELAY_UNTIL_REBOOT);     /* only when it is empty then */
 }
 
 static int Register()
@@ -107,16 +171,17 @@ static int Register()
         return Fail("folders", E_UNEXPECTED);
     exe[MAX_PATH - 1] = 0;
     source = exe;
-    source = source.substr(0, source.find_last_of(L'\\') + 1) + RKM_DLL;
+    source = source.substr(0, source.find_last_of(L'\\') + 1);
     if (!CreateDirectoryW(dir.c_str(), nullptr) && GetLastError() != ERROR_ALREADY_EXISTS)
         return Fail("make the program folder (run as administrator)", LastError());
-    if (!CopyFileW(source.c_str(), dll.c_str(), FALSE) &&
-        !(SetAside(dll) && CopyFileW(source.c_str(), dll.c_str(), FALSE)))
+    if (!CopyFileW((source + RKM_DLL).c_str(), dll.c_str(), FALSE) &&
+        !(Discard(dll) && CopyFileW((source + RKM_DLL).c_str(), dll.c_str(), FALSE)))
         return Fail("copy rkvencmft.dll (is it next to this program?)", LastError());
     hr = CallDll(dll, "DllRegisterServer");
     if (FAILED(hr))
         return Fail("register", hr);
     printf("registered: %ls\n", dll.c_str());
+    Register32(source + L"x86\\" + RKM_DLL);
     return 0;
 }
 
@@ -198,6 +263,9 @@ static int UnregisterOne(const wchar_t *which)
     FreeLibrary(m);
     if (FAILED(hr))
         return Fail("unregister (run as administrator)", hr);
+    if (GetFileAttributesW(Dll32().c_str()) != INVALID_FILE_ATTRIBUTES &&
+        !Regsvr32(std::wstring(L"/u /n /i:") + which + L" \"" + Dll32() + L"\""))
+        printf("32-bit programs: not unregistered\n");
     printf("%ls unregistered\n", which);
     return 0;
 }
@@ -208,6 +276,7 @@ static int Unregister()
     HRESULT hr;
 
     LogOff();
+    Unregister32();
     if (GetFileAttributesW(dll.c_str()) == INVALID_FILE_ATTRIBUTES) {
         printf("nothing to remove\n");
         return 0;
@@ -215,17 +284,10 @@ static int Unregister()
     hr = CallDll(dll, "DllUnregisterServer");
     if (FAILED(hr))
         return Fail("unregister (run as administrator)", hr);
-    DeleteFileW((dll + L".old").c_str());
-    if (!DeleteFileW(dll.c_str())) {
-        /* a program still has it loaded */
-        MoveFileExW(dll.c_str(), nullptr, MOVEFILE_DELAY_UNTIL_REBOOT);
-        MoveFileExW(dir.c_str(), nullptr, MOVEFILE_DELAY_UNTIL_REBOOT);
-        printf("unregistered; the DLL is in use and goes away at the next restart\n");
-    } else {
-        if (!RemoveDirectoryW(dir.c_str()))
-            MoveFileExW(dir.c_str(), nullptr, MOVEFILE_DELAY_UNTIL_REBOOT);     /* an old DLL still in use */
-        printf("unregistered\n");
-    }
+    Discard(dll);
+    if (!RemoveDirectoryW(dir.c_str()))
+        MoveFileExW(dir.c_str(), nullptr, MOVEFILE_DELAY_UNTIL_REBOOT);     /* a program still has the DLL */
+    printf("unregistered\n");
     return 0;
 }
 
@@ -323,6 +385,8 @@ static const struct {
     { L"iyuv", &MFVideoFormat_IYUV },
     { L"i420", &MFVideoFormat_I420 },
     { L"yv12", &MFVideoFormat_YV12 },
+    { L"rgb32", &MFVideoFormat_RGB32 },
+    { L"argb32", &MFVideoFormat_ARGB32 },
 };
 
 struct Options {
@@ -334,13 +398,17 @@ struct Options {
     bool two_d = false;                 /* every other picture in a 2D buffer with a pitch of its own */
     const GUID *input = &MFVideoFormat_NV12;
     bool hevc = false;                  /* profile is not used then */
+    bool d3d = false, manager = false;  /* record: textures; or a graphics device, but pictures in memory */
+    bool bottom_up = false;             /* RGB as Windows keeps it in memory, the last line first */
 
+    bool Rgb() const { return *input == MFVideoFormat_RGB32 || *input == MFVideoFormat_ARGB32; }
+    size_t Bytes() const { return Rgb() ? (size_t)width * height * 4 : (size_t)width * height * 3 / 2; }
     const GUID &Coded() const { return hevc ? MFVideoFormat_HEVC : MFVideoFormat_H264; }
 };
 
 struct Result {
     UINT32 given = 0, taken = 0;
-    unsigned long long bytes = 0;
+    unsigned long long bytes = 0, sum = 14695981039346656037ull;    /* sum: FNV-1a of the video */
     std::vector<UINT32> keys;
     double seconds = 0;
 };
@@ -380,9 +448,32 @@ static LONGLONG Time(const Options &o, UINT32 n)
     return 10000000LL * n / o.fps;
 }
 
-/* The NV12 picture p in the input format of o, without gaps */
+static BYTE Clip(double v)
+{
+    return (BYTE)std::min(std::max(v + 0.5, 0.0), 255.0);
+}
+
+/* The NV12 picture p in the input format of o, without gaps, the top line of RGB first */
 static void Store(const Options &o, const std::vector<BYTE> &p, BYTE *to)
 {
+    if (o.Rgb()) {
+        const bool hd = o.height > 576;
+
+        for (UINT32 r = 0; r < o.height; r++) {
+            BYTE *line = to + 4 * (size_t)o.width * (o.bottom_up ? o.height - 1 - r : r);
+
+            for (UINT32 x = 0; x < o.width; x++, line += 4) {
+                const BYTE *c = &p[(size_t)o.width * (o.height + r / 2) + (x & ~1u)];
+                const double y = 1.164 * (p[(size_t)r * o.width + x] - 16), u = c[0] - 128, v = c[1] - 128;
+
+                line[0] = Clip(y + (hd ? 2.112 : 2.017) * u);
+                line[1] = Clip(y - (hd ? 0.213 : 0.392) * u - (hd ? 0.533 : 0.813) * v);
+                line[2] = Clip(y + (hd ? 1.793 : 1.596) * v);
+                line[3] = 255;
+            }
+        }
+        return;
+    }
     const size_t luma = (size_t)o.width * o.height, chroma = luma / 4;
     BYTE *u = to + luma, *v = u + chroma;
 
@@ -408,7 +499,7 @@ static HRESULT MakeSample(const Options &o, UINT32 n, const std::vector<BYTE> &p
     HRESULT hr;
 
     if (o.two_d && (n & 1)) {
-        std::vector<BYTE> packed(p.size());
+        std::vector<BYTE> packed(o.Bytes());
 
         /* Media Foundation lays the planes out, so this does not share a mistake with the encoder */
         Store(o, p, packed.data());
@@ -420,14 +511,14 @@ static HRESULT MakeSample(const Options &o, UINT32 n, const std::vector<BYTE> &p
         if (FAILED(hr))
             return hr;
     } else {
-        hr = MFCreateMemoryBuffer((DWORD)p.size(), &buffer);
+        hr = MFCreateMemoryBuffer((DWORD)o.Bytes(), &buffer);
         if (SUCCEEDED(hr))
             hr = buffer->Lock(&to, nullptr, nullptr);
         if (FAILED(hr))
             return hr;
         Store(o, p, to);
         buffer->Unlock();
-        buffer->SetCurrentLength((DWORD)p.size());
+        buffer->SetCurrentLength((DWORD)o.Bytes());
     }
     hr = MFCreateSample(&sample);
     if (SUCCEEDED(hr))
@@ -456,6 +547,8 @@ static HRESULT MakeType(const Options &o, const GUID &subtype, IMFMediaType **ou
         hr = MFSetAttributeRatio(t.Get(), MF_MT_FRAME_RATE, o.fps, 1);
     if (SUCCEEDED(hr))
         hr = MFSetAttributeRatio(t.Get(), MF_MT_PIXEL_ASPECT_RATIO, 1, 1);
+    if (SUCCEEDED(hr) && !o.bottom_up && (subtype == MFVideoFormat_RGB32 || subtype == MFVideoFormat_ARGB32))
+        hr = t->SetUINT32(MF_MT_DEFAULT_STRIDE, 4 * o.width);
     if (SUCCEEDED(hr) && (subtype == MFVideoFormat_H264 || subtype == MFVideoFormat_HEVC)) {
         hr = t->SetUINT32(MF_MT_AVG_BITRATE, o.kbit * 1000);
         if (SUCCEEDED(hr))
@@ -618,6 +711,8 @@ static int Encode(const Options &o, Result *r)
             TRY(b->Lock(&p, nullptr, &n));
             if (f)
                 fwrite(p, 1, n, f);
+            for (DWORD i = 0; i < n; i++)
+                r->sum = (r->sum ^ p[i]) * 1099511628211ull;
             b->Unlock();
             r->bytes += n;
             r->taken++;
@@ -642,10 +737,9 @@ static int Encode(const Options &o, Result *r)
     return 0;
 }
 
-static int EncodeCommand(int argc, wchar_t **argv)
+static bool Parse(int argc, wchar_t **argv, Options *options)
 {
-    Options o;
-    Result r;
+    Options &o = *options;
     int i;
 
     o.out = argv[0];
@@ -661,8 +755,12 @@ static int EncodeCommand(int argc, wchar_t **argv)
             o.low_latency = true;
             continue;
         }
-        if (a == L"--hevc") {
+        if (a == L"--hevc" || a == L"hevc") {
             o.hevc = true;
+            continue;
+        }
+        if (a == L"--d3d" || a == L"--manager") {
+            (a == L"--d3d" ? o.d3d : o.manager) = true;
             continue;
         }
         if (a == L"--2d") {
@@ -697,8 +795,18 @@ static int EncodeCommand(int argc, wchar_t **argv)
     if (i != argc || !o.count || !o.fps || !o.kbit || o.width < 64 || o.height < 64 || o.width > 4096 ||
         o.height > 4096) {
         printf("wrong option\n");
-        return 2;
+        return false;
     }
+    return true;
+}
+
+static int EncodeCommand(int argc, wchar_t **argv)
+{
+    Options o;
+    Result r;
+
+    if (!Parse(argc, argv, &o))
+        return 2;
     if (Encode(o, &r))
         return 1;
     printf("%s: %u pictures of %ux%u in, %u out, %u of them IDR\n", r.taken == o.count ? "PASS" : "FAIL", r.given,
@@ -758,7 +866,17 @@ static int Test(bool hevc)
     TRY(MakeType(o, MFVideoFormat_NV12, &in));
     TRY(MakeType(o, o.Coded(), &out));
     Check("wants the output type first", mft->SetInputType(0, in.Get(), 0) == MF_E_TRANSFORM_TYPE_NOT_SET);
-    Check("refuses a D3D manager", mft->ProcessMessage(MFT_MESSAGE_SET_D3D_MANAGER, 1) == E_NOTIMPL);
+    {
+        ComPtr<IMFDXGIDeviceManager> manager;
+        UINT token = 0;
+
+        TRY(MFCreateDXGIDeviceManager(&token, &manager));
+        Check("takes a Direct3D 11 manager, not a Direct3D 9 one",
+              MFGetAttributeUINT32(a.Get(), MF_SA_D3D11_AWARE, FALSE) &&
+              SUCCEEDED(mft->ProcessMessage(MFT_MESSAGE_SET_D3D_MANAGER, reinterpret_cast<ULONG_PTR>(manager.Get()))) &&
+              mft->ProcessMessage(MFT_MESSAGE_SET_D3D_MANAGER, reinterpret_cast<ULONG_PTR>(in.Get())) == E_NOTIMPL &&
+              SUCCEEDED(mft->ProcessMessage(MFT_MESSAGE_SET_D3D_MANAGER, 0)));
+    }
     TRY(mft->SetOutputType(0, out.Get(), 0));
     TRY(mft->GetOutputCurrentType(0, &current));
     {
@@ -859,32 +977,191 @@ static int Test(bool hevc)
         o.input = f.id;
         Check(what, !Encode(o, &r) && r.taken == 40);
     }
+    {
+        Result other;
+
+        o.two_d = false;
+        o.input = &MFVideoFormat_RGB32;
+        hr = Encode(o, &r);
+        o.bottom_up = true;
+        Check("RGB with its last line first gives the same video", !hr && !Encode(o, &other) && r.sum == other.sum);
+    }
     return 0;
 }
 
-/* The MP4 writer chooses the encoder itself; say which one it took. */
-static int Record(const wchar_t *path, bool hevc)
+/* A device as programs that record the screen make it, and its manager */
+static HRESULT Device(ComPtr<ID3D11Device> *device, ComPtr<IMFDXGIDeviceManager> *manager)
 {
+    ComPtr<ID3D11Multithread> threads;
+    UINT token = 0;
+    HRESULT hr = E_FAIL;
+
+    /* 32-bit programs get less from our graphics driver */
+    for (UINT flags : { UINT(D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_VIDEO_SUPPORT),
+                        UINT(D3D11_CREATE_DEVICE_BGRA_SUPPORT), 0u })
+        if (FAILED(hr))
+            hr = D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, flags, nullptr, 0, D3D11_SDK_VERSION,
+                                   device->ReleaseAndGetAddressOf(), nullptr, nullptr);
+    if (SUCCEEDED(hr))
+        hr = device->As(&threads);
+    if (SUCCEEDED(hr)) {
+        threads->SetMultithreadProtected(TRUE);
+        hr = MFCreateDXGIDeviceManager(&token, manager->ReleaseAndGetAddressOf());
+    }
+    return SUCCEEDED(hr) ? (*manager)->ResetDevice(device->Get(), token) : hr;
+}
+
+/* The picture p as a texture: NV12, or RGB as from the screen */
+static HRESULT MakeTexture(const Options &o, UINT32 n, const std::vector<BYTE> &p, ID3D11Device *device, IMFSample **out)
+{
+    D3D11_TEXTURE2D_DESC d = {};
+    ComPtr<ID3D11DeviceContext> context;
+    ComPtr<ID3D11Texture2D> texture;
+    ComPtr<IMFMediaBuffer> buffer;
+    ComPtr<IMFSample> sample;
+    std::vector<BYTE> packed(o.Bytes());
+    HRESULT hr;
+
+    Store(o, p, packed.data());
+    device->GetImmediateContext(&context);
+    d.Width = o.width;
+    d.Height = o.height;
+    d.MipLevels = d.ArraySize = d.SampleDesc.Count = 1;
+    d.Format = o.Rgb() ? DXGI_FORMAT_B8G8R8A8_UNORM : DXGI_FORMAT_NV12;
+    d.BindFlags = D3D11_BIND_SHADER_RESOURCE | (o.Rgb() ? D3D11_BIND_RENDER_TARGET : 0);
+    hr = device->CreateTexture2D(&d, nullptr, &texture);
+    if (FAILED(hr))
+        printf("no texture: 0x%08lx\n", (unsigned long)hr);
+    if (SUCCEEDED(hr))
+        context->UpdateSubresource(texture.Get(), 0, nullptr, packed.data(), o.Rgb() ? 4 * o.width : o.width, 0);
+    if (SUCCEEDED(hr))
+        hr = MFCreateDXGISurfaceBuffer(__uuidof(ID3D11Texture2D), texture.Get(), 0, FALSE, &buffer);
+    if (SUCCEEDED(hr))
+        hr = buffer->SetCurrentLength((DWORD)packed.size());
+    if (SUCCEEDED(hr))
+        hr = MFCreateSample(&sample);
+    if (SUCCEEDED(hr))
+        hr = sample->AddBuffer(buffer.Get());
+    if (SUCCEEDED(hr))
+        hr = sample->SetSampleTime(Time(o, n));
+    if (SUCCEEDED(hr))
+        hr = sample->SetSampleDuration(10000000LL / o.fps);
+    return SUCCEEDED(hr) ? sample.CopyTo(out) : hr;
+}
+
+/* Plays the file with the decoder of Windows, in the graphics chip when there is one, and compares it. */
+static int Compare(const Options &o, IMFDXGIDeviceManager *manager)
+{
+    ComPtr<IMFAttributes> a;
+    ComPtr<IMFSourceReader> reader;
+    ComPtr<IMFMediaType> type;
+    std::vector<BYTE> want;
+    double worst = 100, sum = 0, chroma_sum = 0;
+    bool textures = false;
+    UINT32 n = 0;
+    HRESULT hr;
+
+    TRY(MFCreateAttributes(&a, 2));
+    TRY(a->SetUINT32(MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, TRUE));
+    if (manager)
+        TRY(a->SetUnknown(MF_SOURCE_READER_D3D_MANAGER, manager));
+    TRY(MFCreateSourceReaderFromURL(o.out, a.Get(), &reader));
+    TRY(MFCreateMediaType(&type));
+    TRY(type->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Video));
+    TRY(type->SetGUID(MF_MT_SUBTYPE, MFVideoFormat_NV12));
+    TRY(reader->SetCurrentMediaType((DWORD)MF_SOURCE_READER_FIRST_VIDEO_STREAM, nullptr, type.Get()));
+    for (;;) {
+        ComPtr<IMFSample> s;
+        ComPtr<IMFMediaBuffer> b;
+        ComPtr<IMF2DBuffer> two;
+        ComPtr<IMFDXGIBuffer> dxgi;
+        LONGLONG time = 0;
+        DWORD flags = 0;
+        BYTE *p = nullptr;
+        LONG pitch = 0;
+        double error = 0, chroma = 0, db;
+        UINT32 lines = o.height;
+        DWORD length = 0;
+
+        hr = reader->ReadSample((DWORD)MF_SOURCE_READER_FIRST_VIDEO_STREAM, 0, nullptr, &flags, &time, &s);
+        if (FAILED(hr) && manager && !n) {
+            printf("not played by the graphics chip: 0x%08lx\n", (unsigned long)hr);
+            return Compare(o, nullptr);
+        }
+        if (FAILED(hr))
+            return Fail("play", hr);
+        if (flags & MF_SOURCE_READERF_ENDOFSTREAM)
+            break;
+        if (!s)
+            continue;
+        TRY(s->GetBufferByIndex(0, &b));
+        textures |= SUCCEEDED(b.As(&dxgi));
+        TRY(b.As(&two));
+        TRY(two->Lock2D(&p, &pitch));
+        Draw(o, n, &want);
+        for (UINT32 y = 0; y < o.height; y++)
+            for (UINT32 x = 0; x < o.width; x++) {
+                const int e = p[(ptrdiff_t)y * pitch + x] - want[(size_t)y * o.width + x];
+
+                error += e * e;
+            }
+        /* chroma comes after all lines of the surface, which may be more than the picture's */
+        if (pitch > 0 && SUCCEEDED(two->GetContiguousLength(&length)))
+            for (UINT32 h : { o.height, (o.height + 7) & ~7u, (o.height + 15) & ~15u, (o.height + 31) & ~31u })
+                if (length == (UINT64)((o.width + 15) & ~15u) * h * 3 / 2 || length == (UINT64)pitch * h * 3 / 2)
+                    lines = h;
+        for (UINT32 y = 0; y < o.height / 2; y++)
+            for (UINT32 x = 0; x < o.width; x++) {
+                const int e = p[(ptrdiff_t)(lines + y) * pitch + x] - want[(size_t)(o.height + y) * o.width + x];
+
+                chroma += e * e;
+            }
+        two->Unlock2D();
+        error /= (double)o.width * o.height;
+        chroma /= (double)o.width * o.height / 2;
+        chroma_sum += chroma > 0 ? 10 * log10(255.0 * 255.0 / chroma) : 100;
+        db = error > 0 ? 10 * log10(255.0 * 255.0 / error) : 100;
+        worst = std::min(worst, db);
+        sum += db;
+        n++;
+    }
+    printf("%s: %u pictures played%s, luma %.1f dB, the worst %.1f dB, chroma %.1f dB\n", n == o.count && worst > 25 ? "PASS" : "FAIL", n,
+           textures ? " by the graphics chip" : "", n ? sum / n : 0, worst, n ? chroma_sum / n : 0);
+    return n == o.count && worst > 25 ? 0 : 1;
+}
+
+/* The MP4 writer chooses the encoder itself; say which one it took. */
+static int Record(const Options &o)
+{
+    ComPtr<ID3D11Device> device;
+    ComPtr<IMFDXGIDeviceManager> manager;
     ComPtr<IMFAttributes> a;
     ComPtr<IMFSinkWriter> writer;
     ComPtr<IMFSinkWriterEx> ex;
     ComPtr<IMFMediaType> in, out;
     std::vector<BYTE> picture;
+    LARGE_INTEGER t0, t1, freq;
+    WIN32_FILE_ATTRIBUTE_DATA file = {};
     DWORD stream = 0;
     bool ours = false;
-    Options o;
     HRESULT hr;
 
-    o.hevc = hevc;
-    TRY(MFCreateAttributes(&a, 1));
+    hr = Device(&device, &manager);
+    if (FAILED(hr) && (o.d3d || o.manager))
+        return Fail("Direct3D 11", hr);
+    if (FAILED(hr))
+        manager.Reset();                /* a machine without a graphics driver */
+    TRY(MFCreateAttributes(&a, 2));
     TRY(a->SetUINT32(MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, TRUE));
-    TRY(MFCreateSinkWriterFromURL(path, nullptr, a.Get(), &writer));
+    if (o.d3d || o.manager)
+        TRY(a->SetUnknown(MF_SINK_WRITER_D3D_MANAGER, manager.Get()));
+    TRY(MFCreateSinkWriterFromURL(o.out, nullptr, a.Get(), &writer));
     TRY(MakeType(o, o.Coded(), &out));
-    TRY(MakeType(o, MFVideoFormat_NV12, &in));
+    TRY(MakeType(o, *o.input, &in));
     TRY(writer->AddStream(out.Get(), &stream));
+    TRY(writer.As(&ex));
     TRY(writer->SetInputMediaType(stream, in.Get(), nullptr));
     TRY(writer->BeginWriting());
-    TRY(writer.As(&ex));
     for (DWORD i = 0;; i++) {
         ComPtr<IMFTransform> mft;
         ComPtr<IMFAttributes> t;
@@ -895,26 +1172,32 @@ static int Record(const wchar_t *path, bool hevc)
             break;
         if (SUCCEEDED(mft->GetAttributes(&t)) && t)
             url = Text(t.Get(), MFT_ENUM_HARDWARE_URL_Attribute);
-        ours |= url == (hevc ? RKM_HEVC_URL : RKM_URL);
+        ours |= url == (o.hevc ? RKM_HEVC_URL : RKM_URL);
         printf("transform %lu: %s, %ls\n", i, category == MFT_CATEGORY_VIDEO_ENCODER ? "encoder" : "other",
                url.empty() ? L"software" : url.c_str());
     }
+    QueryPerformanceFrequency(&freq);
+    QueryPerformanceCounter(&t0);
     for (UINT32 n = 0; n < o.count; n++) {
         ComPtr<IMFSample> s;
 
         Draw(o, n, &picture);
-        TRY(MakeSample(o, n, picture, &s));
+        TRY(o.d3d ? MakeTexture(o, n, picture, device.Get(), &s) : MakeSample(o, n, picture, &s));
         TRY(writer->WriteSample(stream, s.Get()));
     }
     TRY(writer->Finalize());
-    printf("PASS: %u pictures in %ls\nthe MP4 writer used the Rockchip encoder: %s\n", o.count, path,
-           ours ? "YES" : "no");
-    return 0;
+    QueryPerformanceCounter(&t1);
+    GetFileAttributesExW(o.out, GetFileExInfoStandard, &file);
+    printf("PASS: %u pictures in %ls, %.0f kbit/s, asked for %u, %.1f pictures/s\nthe MP4 writer used the Rockchip encoder: %s\n",
+           o.count, o.out, file.nFileSizeLow * 8.0 * o.fps / o.count / 1000, o.kbit,
+           o.count * (double)freq.QuadPart / (t1.QuadPart - t0.QuadPart), ours ? "YES" : "no");
+    return Compare(o, manager.Get());
 }
 
 int wmain(int argc, wchar_t **argv)
 {
     std::wstring command = argc > 1 ? argv[1] : L"", second = argc > 2 ? argv[2] : L"";
+    Options o;
     int result;
     HRESULT hr;
 
@@ -932,11 +1215,12 @@ int wmain(int argc, wchar_t **argv)
     if (command == L"log" && argc == 3 && second == L"show")
         return LogShow();
     if (!((command == L"list" || command == L"test") && argc == 2) && !(command == L"encode" && argc >= 3) &&
-        !(command == L"record" && (argc == 3 || (argc == 4 && !wcscmp(argv[3], L"hevc"))))) {
-        printf("rkvencmft-tool register | unregister [hevc] | list | test | record OUT.mp4 [hevc] | log on|off|show\n"
+        !(command == L"record" && argc >= 3)) {
+        printf("rkvencmft-tool register | unregister [hevc] | list | test | record OUT.mp4 | log on|off|show\n"
                "rkvencmft-tool encode OUT.h264 [--size WxH] [--count N] [--fps N] [--bitrate KBIT] [--gop N]\n"
                "               [--profile 66|77|100] [--quality N] [--cbr] [--low-latency]\n"
-               "               [--input nv12|iyuv|i420|yv12] [--2d] [--hevc] [--save-source OUT.nv12]\n");
+               "               [--input nv12|iyuv|i420|yv12|rgb32|argb32] [--2d] [--hevc] [--save-source OUT.nv12]\n"
+               "rkvencmft-tool record OUT.mp4 [the same options] [--d3d | --manager]\n");
         return 2;
     }
     hr = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
@@ -953,7 +1237,7 @@ int wmain(int argc, wchar_t **argv)
         result = result || g_bad;
         printf("%s\n", result ? "FAIL" : "PASS: every check");
     } else if (command == L"record")
-        result = Record(argv[2], argc == 4);
+        result = Parse(argc - 2, argv + 2, &o) ? Record(o) : 2;
     else
         result = EncodeCommand(argc - 2, argv + 2);
     MFShutdown();
