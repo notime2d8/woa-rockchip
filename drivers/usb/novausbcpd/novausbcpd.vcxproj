@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="utf-8"?>
+<Project DefaultTargets="Build" xmlns="http://schemas.microsoft.com/developer/msbuild/2003">
+  <!-- The source list for the driver build script (build.py) -->
+  <PropertyGroup Label="Globals">
+    <KMDF_VERSION_MAJOR>1</KMDF_VERSION_MAJOR>
+    <KMDF_VERSION_MINOR>31</KMDF_VERSION_MINOR>
+  </PropertyGroup>
+  <ItemGroup>
+    <ClCompile Include="novausbcpd.c" />
+    <ClCompile Include="fusb302.c" />
+    <ClCompile Include="udphy.c" />
+  </ItemGroup>
+</Project>
