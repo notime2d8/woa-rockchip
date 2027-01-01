@@ -90,6 +90,18 @@ RkAdcResetLocked(
     WDF_MEMORY_DESCRIPTOR inDesc;
     NTSTATUS status;
 
+    /* The same two writes and holds as RSTC, without the ACPI request: with
+     * two channels read every poll that request ran twice per poll and was
+     * most of this driver's CPU time (WPR trace, December 21, 2026). */
+    if (ctx->ResetReg != NULL) {
+        WRITE_REGISTER_ULONG((volatile ULONG *)ctx->ResetReg, ctx->Soc->ResetAssert);
+        KeStallExecutionProcessor(20);
+        WRITE_REGISTER_ULONG((volatile ULONG *)ctx->ResetReg, ctx->Soc->ResetRelease);
+        KeStallExecutionProcessor(5);
+        ctx->Resets++;
+        return STATUS_SUCCESS;
+    }
+
     RtlZeroMemory(&input, sizeof(input));
     input.Signature = ACPI_EVAL_INPUT_BUFFER_SIGNATURE;
     input.MethodNameAsUlong = (ULONG)'CTSR';        /* "RSTC" */
@@ -336,15 +348,15 @@ RkAdcEvtTimer(
             /* No key counts until the keys have been seen released: a
              * key held through boot, or a converter reading 0 V, must not
              * press the power button. */
-            if (SaradcDebounceStep(&ctx->KeyDebounce,
-                                   SaradcKeyArmStep(&ctx->KeyArm,
-                                                    SaradcKeysClassify(&ctx->Keymap, keysUv)))) {
-                RkAdcHidReport(ctx, ctx->KeyDebounce.Stable);
-            }
+            SaradcDebounceStep(&ctx->KeyDebounce,
+                SaradcKeyArmStep(&ctx->KeyArm, SaradcKeysClassify(&ctx->Keymap, keysUv)));
             armedNow = (BOOLEAN)(ctx->KeyArm.Armed && !ctx->KeyArmSaved);
             if (armedNow) {
                 ctx->KeyArmSaved = TRUE;
             }
+        } else if (ctx->HaveAuxKey) {
+            // A working secondary channel can mask primary conversion failures.
+            SaradcDebounceStep(&ctx->KeyDebounce, SARADC_NO_KEY);
         }
     }
 
@@ -364,6 +376,18 @@ RkAdcEvtTimer(
         }
     }
 
+    if (ctx->HaveAuxKey) {
+        int classified = SARADC_NO_KEY;
+
+        status = RkAdcConvertLocked(ctx, ctx->AuxKeyChannel, &raw);
+        if (NT_SUCCESS(status)) {
+            ULONG uv = SaradcRawToMicrovolts(raw, ctx->VrefMicrovolts, RKADC_BITS);
+            classified = SaradcKeyArmStep(&ctx->AuxKeyArm,
+                                         SaradcKeysClassify(&ctx->AuxKeymap, uv));
+        }
+        SaradcDebounceStep(&ctx->AuxKeyDebounce, classified);
+    }
+
     if (ctx->TimeoutsInRow >= RKADC_MAX_TIMEOUTS) {
         /* The converter does not answer: its clock is off, or this is not
          * the block the firmware says it is.  Stop rather than spin. */
@@ -371,17 +395,21 @@ RkAdcEvtTimer(
         ctx->Polling = FALSE;
         ctx->Stopped = TRUE;
         stopped = TRUE;
-        if (ctx->HaveKeys && ctx->KeyDebounce.Stable != SARADC_NO_KEY) {
+        if (ctx->HaveKeys) {
             SaradcDebounceInit(&ctx->KeyDebounce, SARADC_NO_KEY, ctx->KeySamples);
-            RkAdcHidReport(ctx, SARADC_NO_KEY);
+            SaradcDebounceInit(&ctx->AuxKeyDebounce, SARADC_NO_KEY, ctx->KeySamples);
         }
     }
 
-    /* The counters (DiagConversions, DiagHidReports) in the registry: at
-     * each HID report and every RKADC_DIAG_REFRESH_MS, so a tester reading
-     * them back sees them move (the timer runs at PASSIVE_LEVEL). */
-    diagDue = (BOOLEAN)(ctx->HidReports != ctx->DiagSavedHidReports ||
-                        nowMs - ctx->DiagSavedMs >= RKADC_DIAG_REFRESH_MS);
+    if (ctx->HaveKeys) {
+        RkAdcHidReport(ctx);
+    }
+
+    /* Upstream writes the counters (DiagConversions, DiagHidReports) to the
+     * registry at each HID report and every RKADC_DIAG_REFRESH_MS. Not here:
+     * that is a write to the SYSTEM hive, on the card Windows runs from,
+     * every five seconds for as long as the machine is on. */
+    diagDue = FALSE;
     RkAdcArmTimerLocked(ctx);
     WdfWaitLockRelease(ctx->Lock);
 
@@ -480,6 +508,15 @@ RkAdcEvtPrepareHardware(
     } else {
         status = RkAdcResetLocked(ctx);
         ctx->HaveReset = (BOOLEAN)NT_SUCCESS(status);
+        /* RSTC ran, so the firmware means the reset to be used: from here
+         * on the driver writes the reset register itself. */
+        if (ctx->HaveReset && ctx->Soc->ResetReg != 0 && ctx->ResetReg == NULL) {
+            PHYSICAL_ADDRESS reset;
+
+            reset.QuadPart = (LONGLONG)ctx->Soc->ResetReg;
+            ctx->ResetReg = (PUCHAR)MmMapIoSpaceEx(reset, sizeof(ULONG),
+                                                   PAGE_READWRITE | PAGE_NOCACHE);
+        }
     }
     ctx->LastChannel = RK3X_SARADC_NO_CHANNEL;
     WdfWaitLockRelease(ctx->Lock);
@@ -523,6 +560,10 @@ RkAdcEvtReleaseHardware(
 
     WdfWaitLockAcquire(ctx->Lock, NULL);
     RkAdcQuiesceLocked(ctx);
+    if (ctx->ResetReg != NULL) {
+        MmUnmapIoSpace(ctx->ResetReg, sizeof(ULONG));
+        ctx->ResetReg = NULL;
+    }
     if (ctx->Regs != NULL) {
         MmUnmapIoSpace(ctx->Regs, ctx->RegsLength);
         ctx->Regs = NULL;
@@ -549,6 +590,8 @@ RkAdcEvtD0Entry(
         SaradcKeyArmInit(&ctx->KeyArm, RKADC_KEY_ARM_SAMPLES);
         ctx->KeyArmSaved = FALSE;
         SaradcDebounceInit(&ctx->KeyDebounce, SARADC_NO_KEY, ctx->KeySamples);
+        SaradcKeyArmInit(&ctx->AuxKeyArm, RKADC_KEY_ARM_SAMPLES);
+        SaradcDebounceInit(&ctx->AuxKeyDebounce, SARADC_NO_KEY, ctx->KeySamples);
     }
     ctx->Polling = (BOOLEAN)(ctx->HaveJack || (ctx->HaveKeys && ctx->VhfStarted));
     if (ctx->Polling) {
@@ -571,9 +614,10 @@ RkAdcEvtD0Exit(
     WdfWaitLockAcquire(ctx->Lock, NULL);
     ctx->Polling = FALSE;
     /* No key outlives the device. */
-    if (ctx->HaveKeys && ctx->KeyDebounce.Stable != SARADC_NO_KEY) {
+    if (ctx->HaveKeys) {
         SaradcDebounceInit(&ctx->KeyDebounce, SARADC_NO_KEY, ctx->KeySamples);
-        RkAdcHidReport(ctx, SARADC_NO_KEY);
+        SaradcDebounceInit(&ctx->AuxKeyDebounce, SARADC_NO_KEY, ctx->KeySamples);
+        RkAdcHidReport(ctx);
     }
     RkAdcQuiesceLocked(ctx);
     WdfWaitLockRelease(ctx->Lock);
