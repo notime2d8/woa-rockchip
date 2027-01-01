@@ -41,6 +41,7 @@
 | `drivers/video/rk3xhdmirx/hdmirx_regs.h`，HDMI RX 寄存器布局 | 主线 Linux drivers/media/platform/synopsys/hdmirx/snps_hdmirx.h，Rockchip Electronics | GPL-2.0（文件头） |
 | `drivers/video/rkvenc`，RK3588 编码器的 H.264 和 HEVC 寄存器数值、启动和出错处理顺序 | 基于 "media: rockchip: Add a VEPU580 stateless H.264/HEVC encoder driver for the RK3588"，Arun Iyengar，linux-media，2026-11-10 | GPL-2.0（文件头） |
 | `tools/rkvenctest/rfc`，该系列的两个文件，测试用，未改动 | Arun Iyengar | GPL-2.0（文件头） |
+| `tools/emmcbackup/miniz.c`、`miniz.h`，miniz 3.1.2，未改动 | Rich Geldreich、RAD Game Tools、Valve Software | MIT（文件头） |
 
 有两项没有明确的许可证：`dwcsdhc` 和 `csaudiork3x`。
 

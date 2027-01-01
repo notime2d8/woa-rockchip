@@ -2,11 +2,11 @@
 
 [English](video-encoder.md) | 简体中文
 
-在 JLCLab (LCKFB) TaishanPi 4M（RK3588）上，Windows 程序可以用芯片的编码器录制 H.264 和 HEVC（H.265）。这是实验功能，默认关闭。两种格式都已在这块板子上通过测试。
+Windows 程序可以用芯片的编码器录制 H.264 和 HEVC（H.265）。两种格式都已在 Indiedroid Nova（RK3588S）和 JLCLab (LCKFB) TaishanPi 4M（RK3588）上通过测试。
 
-0.8.1 正式版里没有它。下一个正式版发布之前，请用 [`ci`](https://github.com/gahingwoo/woa-rockchip/releases/tag/ci) 构建的驱动包（整体没有测试过）。固件要比 v1.1-tspi4m.1 新。
+Nova 的镜像会自动打开它，无需操作。在 TaishanPi 4M 上这是实验功能，默认关闭。0.8.1 正式版里没有它。下一个正式版发布之前，请用 [`ci`](https://github.com/gahingwoo/woa-rockchip/releases/tag/ci) 构建的驱动包（整体没有测试过）。固件要比 v1.1-tspi4m.1 新。
 
-## 打开
+## 打开（TaishanPi 4M）
 
 1. 在固件设置里打开 *Video encoder (experimental)*。
 2. 以管理员身份，在[驱动包](../tools/rk3576-drivers/README.zh-CN.md)目录里运行，然后重启：
@@ -24,8 +24,11 @@
 | 程序 | 能否使用 |
 |---|---|
 | ffmpeg | 能：`-c:v h264_mf -hw_encoding 1`，HEVC 用 `hevc_mf`。两种都已板测 |
-| 其他向 Media Foundation 指定要硬件编码器的程序 | 应该能，未测试 |
-| 由 Windows 选择编码器的程序 | 不能：Windows 优先用微软的软件编码器，已用它的 MP4 写入器测过。相机和 Clipchamp 可能也是这样，未测试 |
+| 其他向 Media Foundation 指定要硬件编码器的程序 | 能，已用我们自己的工具测过 |
+| 使用 Windows MP4 写入器的程序 | 把自己的图形设备交给写入器时能；否则 Windows 用微软的软件编码器 |
+| Game Bar | 不能：它需要 NV12 纹理，图形驱动目前还不提供给它 |
+| 截图工具 | 未知：测试中没能启动它的录制 |
+| 相机、Clipchamp | 未测试 |
 | OBS 33.0.3 | 不能，它没有 Media Foundation 编码器，需要 [PR 11993](https://github.com/obsproject/obs-studio/pull/11993) 或插件 |
 | Edge、Chrome | 只有加一个不安全的开关才行，见下文 |
 

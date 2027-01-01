@@ -40,7 +40,7 @@ build.
 | Feature | Driver | Status | Note |
 |---|---|---|---|
 | eMMC (boot disk) | dwcsdhc | board-tested | |
-| SD card | worproject dwcmshc | board-tested | ours refuses the RK3588 slot |
+| SD card | worproject dwcmshc | board-tested | ours takes the slot through the firmware's SiP service since December 2026, not yet run on a board |
 | Ethernet | dwc_eqos | board-tested | |
 | USB 3 ports | inbox usbxhci | board-tested | |
 | USB 2.0 ports | rkcp0d20-ehci (inbox usbehci), rkohci | board-tested | 24H2 and later. rkohci: keyboards, mice and other USB 1.1 devices. The 0.8.0 package lacks rkcp0d20-ehci: without it, and on 23H2, keyboards and mice work only in the lower blue USB port |

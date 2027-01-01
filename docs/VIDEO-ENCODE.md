@@ -1,6 +1,7 @@
 # Hardware video encode on Windows: design
 
-Experimental, off by default. How to use it:
+On in the image for the Indiedroid Nova, elsewhere experimental and off by
+default. How to use it:
 [video-encoder.md](video-encoder.md). This page is the design. What exists:
 
 - [rkvenc](../drivers/video/rkvenc), a driver that encodes H.264 and
@@ -221,14 +222,14 @@ Board time decides the schedule, so there are no dates here.
 - P pictures hang the RK3576 core for a reason not yet known.
   Casanova's driver supports that core and is the place to compare.
 - An encoder MFT without Microsoft's merit certificate may be ranked last or
-  skipped by some apps. On the TaishanPi 4M the MP4 writer picked
-  Microsoft's software encoder over `mftenctest` and over `rkvencmft`. The registry's
+  skipped by some apps. Without a graphics device from the program, the MP4
+  writer picks Microsoft's software encoder; with one it picks ours. The registry's
   `Preferred` list does not help: its H.264 entry is Microsoft's decoder,
   and Windows protects the key.
 - Browsers use the encoder only with an unsafe switch. See "Edge" above.
 - The tuning values are undocumented; wrong ones probably
   cost quality, not function.
-- System-memory input copies every picture. 1080p60 is about 190 MB/s,
+- Every picture is copied, also from a texture. 1080p60 is about 190 MB/s,
   acceptable for a first version but not for 4K60.
 - The builder takes sizes from 64x64 to 4096x4096. Wider pictures need an
   external line buffer.
